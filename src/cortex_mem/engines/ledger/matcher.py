@@ -216,8 +216,11 @@ def group_of(event: Event, ctx: EngineContext) -> str | None:
 def match_claim(
     event: Event, ctx: EngineContext, store: LedgerStore, cfg: LedgerConfig
 ) -> tuple[Match | None, str | None]:
-    """(the claim found, the record's core group id)."""
+    """(the claim found, the record's core group id). A record with a core
+    group is matched through groups; one without (no port, or the embedder
+    rejected its text) by text, so it can still join a restatement."""
+    group_id = group_of(event, ctx)
     matcher: ClaimMatcher = (
-        GroupMatcher(cfg) if similar_of(ctx) is not None else LexicalMatcher(cfg)
+        GroupMatcher(cfg) if group_id is not None else LexicalMatcher(cfg)
     )
-    return matcher.match(event, ctx, store), group_of(event, ctx)
+    return matcher.match(event, ctx, store), group_id

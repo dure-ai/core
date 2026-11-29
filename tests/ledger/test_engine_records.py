@@ -645,3 +645,19 @@ def test_joining_a_large_claim_does_not_read_the_memory_of_each_record():
     assert st.memory_reads <= CFG.match_pool + 3  # search hits, not every record
     assert st.evidence_scans == 1  # copy check and re-evaluation share one read
     assert [e.event_id for e in LedgerStore(st).evidence("c-e00")][-1] == "new"
+
+
+@pytest.mark.parametrize(
+    "groups", [None, {}, {"e1": "g"}], ids=["lexical", "port-no-groups", "port-second-ungrouped"]
+)
+def test_a_record_the_embedder_rejected_is_matched_by_text(groups):
+    """With embeddings on, a record without a core group (its text was rejected) matches
+    as on the lexical path, and its signature is indexed for the next restatement."""
+    rt, db = runtime(groups=groups)
+    rt.append(ev("e1", FACT, user="u1"))
+    rt.append(ev("e2", FACT, user="u2", minutes=1))
+
+    st = state(db)
+    assert [c.id for c in st.claims()] == ["c-e1"]
+    assert {e.event_id for e in st.evidence("c-e1")} == {"e1", "e2"}
+    assert count(db, "sig:") == 1

@@ -41,7 +41,6 @@ from cortex_mem.engines.ledger.judge import (
 from cortex_mem.engines.ledger.matcher import DOWN, eligible, match_claim
 from cortex_mem.engines.ledger.model import Claim, Derived, Evidence, Memory
 from cortex_mem.engines.ledger.retrieve import handoff as retrieve_handoff
-from cortex_mem.engines.ledger.similar import similar_of
 from cortex_mem.engines.ledger.store import LedgerStore
 from cortex_mem.engines.ledger.text import signature
 
@@ -179,7 +178,7 @@ class LedgerEngine:
             claim = found
         if group_id is not None:
             store.add_to_group(group_id, claim.id)
-        if similar_of(ctx) is None:
+        if group_id is None:  # matched by text, so the next restatement can find it by text
             self._index_signature(event, claim, store)
 
         derived: Derived | None = None
