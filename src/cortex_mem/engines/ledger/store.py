@@ -69,6 +69,11 @@ def _k_skip(reason: str, event_id: str, detail: str) -> str:
     return f"skip:{_enc(reason)}:{_enc(event_id)}:{_enc(detail)}"
 
 
+def _k_verdict(digest: str) -> str:
+    """`verdict:<digest>`: a judge's answer, kept so a replay asks nothing (see `judge.ask_kept`)."""
+    return f"verdict:{_enc(digest)}"
+
+
 def _k_sig(scope: Scope, owner: str, signature: str) -> str:
     """`sig:<scope>:<owner>:<signature>`: the claim a text fingerprint
     (`text.signature`) points at."""
@@ -180,10 +185,19 @@ class LedgerStore:
         if replace or self._s.get(key) is None:
             self._s.put(key, claim_id)
 
+    def verdict(self, digest: str) -> bool | None:
+        """A kept judge answer, or None if the judge was never asked this."""
+        raw: object = self._s.get(_k_verdict(digest))
+        return None if raw is None else raw is True
+
+    def put_verdict(self, digest: str, answer: bool) -> None:
+        """Keep a judge answer."""
+        self._s.put(_k_verdict(digest), answer)
+
     def skip(self, reason: str, event_id: str, detail: str = "") -> None:
         """Count one event the engine passed over, under `reason`
         (`org_scope`, `unknown_outcome`, `unknown_ref`, `out_of_scope_evidence`,
-        `verified_not_canonical`).
+        `verified_not_canonical`, `verified_disagrees`).
         `detail` tells apart several skips of one event (the unknown ref, the
         claim out of scope). The same (reason, event, detail) counts once, so
         observing an event again does not change the counts."""

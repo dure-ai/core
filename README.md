@@ -134,7 +134,9 @@ uv run python scripts/sqlite_to_pg.py ~/.cortex-mem/cortex.db postgresql://user:
 
 **건넬 때(`handoff`).** 지식 검색·기록 검색(임베딩을 켜면 의미 검색 두 목록도)을 RRF로 합쳐 주장 단위로 모으고, 상태 가중·최신성을 곱해 순위를 낸다. deprecated·archived와 조건이 호출자의 `context`와 다른 주장은 뺀다. 항목 하나가 주장 하나이고, 본문 아래에 `[established · human 1, test 1 · 2 sources · since 2026-10-03]` 같은 출처 줄을 붙이며, `sources`에는 지지 이벤트가 모두 들어간다. `status`는 승격된 established만 `knowledge`, 나머지는 `memory`다.
 
-**상태와 다시 만들기.** 판정 기록은 모두 `ctx.state`에 있다. `state_version`은 상태 형식(`STATE_FORMAT = "2"`: 증거 줄이 기록에서 왔는지(`record`)를 함께 저장한다)과 설정의 해시를 합친 값이다(`2+<해시>`). 설정이 무엇이 지식이 되는지를 정하므로, 다른 설정으로 쌓인 저장소를 이어 쓰지 않고 처음부터 다시 받는다. 같은 값은 쓰는 방법이 달라도(`0.8`과 `0.80`) 같은 해시다. 버전이나 색인 지문이 바뀌면 런타임이 상태를 비우고 처음부터 다시 전달하고, 같은 지식 베이스가 다시 만들어진다. 주장을 만들지 않고 넘긴 이벤트 수는 `ledger:skipped` 키에 이유별로 남는다(`org_scope`, `unknown_outcome`, `unknown_ref`, `out_of_scope_evidence`, `verified_not_canonical`). 같은 이벤트가 다시 전달돼도 한 번만 센다.
+**모델 판정(선택).** `CORTEX_LEDGER_JUDGE_URL`(OpenAI 호환 채팅 API 주소)과 `CORTEX_LEDGER_JUDGE_MODEL`을 함께 설정하면(`CORTEX_LEDGER_JUDGE_API_KEY`는 선택) 규칙이 어림하던 두 질문을 모델에 묻는다. 하나만 설정하면 시작할 때 `ValueError`로 멈추고, 둘 다 없으면 규칙만 쓴다. ① 같은 주장: 매처가 찾은 주장의 대표 기록과 새 기록이 같은 사실인지 묻고, 아니면 새 주장을 연다(같은 주제의 다른 값이 표를 더하지 않게). 글자가 같으면 묻지 않는다. ② 일치: 검증된 판정이 대표가 아닌 기록을 가리킬 때, 그 기록이 대표 기록과 맞는지 묻고 맞으면 주장에 센다(아니면 `verified_disagrees`로 넘김. 판정이 없을 때는 지금처럼 `verified_not_canonical`). 답은 `ctx.state`에 (모델, 프롬프트 버전, 질문, 두 글)로 남아 같은 쌍은 다시 묻지 않는다. 모델 이름과 프롬프트 버전은 `state_version`에 들어가 판정을 켜거나 바꾸면 상태를 처음부터 다시 만든다. 호출이 실패하거나 예/아니오가 아닌 답이면 `JudgeError`로 그 이벤트를 실패시키고, 규칙으로 대신 정하지 않는다(두 엔진의 결과가 섞이지 않게). 엔진은 표준 라이브러리(`urllib`)로만 호출하므로 의존성은 늘지 않는다.
+
+**상태와 다시 만들기.** 판정 기록은 모두 `ctx.state`에 있다. `state_version`은 상태 형식(`STATE_FORMAT = "2"`: 증거 줄이 기록에서 왔는지(`record`)를 함께 저장한다)과 설정의 해시를 합친 값이다(`2+<해시>`). 설정이 무엇이 지식이 되는지를 정하므로, 다른 설정으로 쌓인 저장소를 이어 쓰지 않고 처음부터 다시 받는다. 같은 값은 쓰는 방법이 달라도(`0.8`과 `0.80`) 같은 해시다. 버전이나 색인 지문이 바뀌면 런타임이 상태를 비우고 처음부터 다시 전달하고, 같은 지식 베이스가 다시 만들어진다. 주장을 만들지 않고 넘긴 이벤트 수는 `ledger:skipped` 키에 이유별로 남는다(`org_scope`, `unknown_outcome`, `unknown_ref`, `out_of_scope_evidence`, `verified_not_canonical`, `verified_disagrees`). 같은 이벤트가 다시 전달돼도 한 번만 센다.
 
 설정 키(값은 모두 문자열이다. 기본값은 `config.py`와 같다):
 

@@ -32,6 +32,7 @@ from cortex_mem.engines.ledger.evidence import (
     tally,
 )
 from cortex_mem.engines.ledger.gate import evaluate
+from cortex_mem.engines.ledger.judge import ClaimJudge, ask_kept, judge_from_env
 from cortex_mem.engines.ledger.matcher import DOWN, eligible, match_claim
 from cortex_mem.engines.ledger.model import Claim, Derived, Evidence, Memory
 from cortex_mem.engines.ledger.retrieve import handoff as retrieve_handoff
@@ -50,18 +51,28 @@ class LedgerEngine:
 
     STATE_FORMAT: ClassVar[str] = "2"  # 2: evidence rows carry `record`
 
-    def __init__(self, config: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self, config: Mapping[str, str] | None = None, judge: ClaimJudge | None = None
+    ) -> None:
         """Parse `config` (string keys and values, see README); None or an
         empty mapping means the defaults. Raises ValueError on an unknown
-        key or an out-of-range value."""
+        key or an out-of-range value.
+
+        `judge` answers whether records state the same fact and agree
+        (`judge.py`); None takes the one CORTEX_LEDGER_JUDGE_URL and
+        CORTEX_LEDGER_JUDGE_MODEL configure, and without them the rules
+        decide alone."""
         self._cfg = LedgerConfig.from_mapping(config)
+        self._claim_judge: ClaimJudge | None = judge if judge is not None else judge_from_env()
 
     @property
     def state_version(self) -> str:
         """The state format and a digest of the settings. The settings decide
         what becomes knowledge, so a store delivered under other settings is
-        replayed under these instead of continued (contract: state_version)."""
-        return f"{self.STATE_FORMAT}+{self._cfg.fingerprint()}"
+        replayed under these instead of continued (contract: state_version).
+        A judge decides too, so its name is part of it."""
+        judge = "" if self._claim_judge is None else f"+judge:{self._claim_judge.name}"
+        return f"{self.STATE_FORMAT}+{self._cfg.fingerprint()}{judge}"
 
     def observe(self, event: Event, ctx: EngineContext) -> Sequence[Decision]:
         """Apply one event and return the decisions it causes.
@@ -135,6 +146,8 @@ class LedgerEngine:
             return []  # delivered again: this record is already in the ledger
 
         match, group_id = match_claim(event, ctx, store, self._cfg)
+        if match is not None and not self._same_fact(event, match.claim_id, ctx, store):
+            match = None  # same topic, another fact: it opens its own claim
         if match is None:
             claim = Claim(
                 id=f"c-{event.id}",
@@ -250,10 +263,14 @@ class LedgerEngine:
                 store.skip("out_of_scope_evidence", event.id, claim_id)
                 continue
             if channel_of(event) in VERIFIED and not self._names_body(event, claim):
-                # Before an LLM judge, records in one claim are only known to share a topic,
-                # not to agree: a verified judgment of another record says nothing about the body.
-                store.skip("verified_not_canonical", event.id, claim_id)
-                continue
+                if self._claim_judge is None:
+                    # Without a judge, records in one claim are only known to share a topic,
+                    # not to agree: a verified judgment of another record says nothing about the body.
+                    store.skip("verified_not_canonical", event.id, claim_id)
+                    continue
+                if not self._named_agrees(event, claim, ctx, store):
+                    store.skip("verified_disagrees", event.id, claim_id)
+                    continue
             if store.judged(claim_id, event.id):
                 continue  # delivered again: this judgment is already counted
             store.mark_judged(claim_id, event.id)
@@ -315,6 +332,35 @@ class LedgerEngine:
             claim.invalid_since = since
             store.put_claim(claim)
         return out
+
+    def _same_fact(self, event: Event, claim_id: str, ctx: EngineContext, store: LedgerStore) -> bool:
+        """With a judge: whether the record states the fact of the claim's canonical record.
+        Without one, the matcher's similarity is the answer."""
+        if self._claim_judge is None:
+            return True
+        claim = store.claim(claim_id)
+        assert claim is not None, f"matcher returned unknown claim {claim_id!r}"
+        canonical = self._text(claim.canonical, ctx)
+        return canonical is None or ask_kept(self._claim_judge, store, "same", event.text, canonical)
+
+    def _named_agrees(self, event: Event, claim: Claim, ctx: EngineContext, store: LedgerStore) -> bool:
+        """With a judge: whether some record of the claim the judgment names agrees
+        with the claim's canonical record, records asked in id order."""
+        assert self._claim_judge is not None
+        canonical = self._text(claim.canonical, ctx)
+        named = sorted(
+            ref for ref in event.refs if (m := store.memory(ref)) is not None and m.claim_id == claim.id
+        )
+        for record in ctx.events.get(named):
+            if canonical is not None and ask_kept(self._claim_judge, store, "agrees", record.text, canonical):
+                return True
+        return False
+
+    @staticmethod
+    def _text(event_id: str, ctx: EngineContext) -> str | None:
+        """The text of a record in the log, or None if the log does not hold it."""
+        found = ctx.events.get([event_id])
+        return found[0].text if found else None
 
     @staticmethod
     def _names_body(event: Event, claim: Claim) -> bool:
