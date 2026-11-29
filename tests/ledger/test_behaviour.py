@@ -33,7 +33,7 @@ FACT = "the deploy script must run migrations before restarting the api server e
 NEAR = "the deploy script must run migrations before restarting the api server each time"
 # A different wording: only a similarity port can join it to FACT.
 OTHER = "always apply the database schema changes first, then restart the service"
-# Two values of one setting: a group joins them (there is no judge yet), but they do not agree.
+# Two values of one setting: without a judge a group joins them, but they do not agree.
 PORT_8080 = "the staging api gateway listens on port 8080 and the health check path is /healthz behind the proxy"
 PORT_9090 = "the staging api gateway listens on port 9090 and the health check path is /healthz behind the proxy"
 
@@ -142,9 +142,9 @@ def test_with_the_port_two_peoples_records_in_one_group_promote_without_the_veri
 
 @pytest.mark.parametrize("port", [False, True], ids=["lexical", "port"])
 def test_a_conflicting_record_does_not_promote_the_first_one_as_team_knowledge(db, port):
-    """Two people record the same setting with different values. A group can join them (there is no
-    judge yet), so the other value must not supply the second vote: nothing is promoted until a
-    verified source confirms one of them."""
+    """Two people record the same setting with different values. Without a judge a group can join
+    them, so the other value must not supply the second vote: nothing is promoted until a verified
+    source confirms one of them."""
     rt, _ = runtime(LedgerEngine(), db=db, groups={"e1": "g", "e2": "g"} if port else None)
     rt.append(ev("e1", PORT_8080, user="ann"))
     rt.append(ev("e2", PORT_9090, user="bob", minutes=1))
@@ -157,7 +157,7 @@ def test_a_conflicting_record_does_not_promote_the_first_one_as_team_knowledge(d
 
 @pytest.mark.parametrize("port", [False, True], ids=["lexical", "port"])
 def test_verifying_the_other_value_does_not_promote_the_first_one(db, port):
-    """Until an LLM judge decides whether the records in one claim say the same thing, they are only
+    """Without a judge to say whether the records in one claim say the same thing, they are only
     known to share a topic. A verified judgment of bob's 9090 record says nothing about ann's 8080
     body, so it counts for the claim only when it names the claim or its canonical record."""
     rt, _ = runtime(LedgerEngine(), db=db, groups={"e1": "g", "e2": "g"} if port else None)

@@ -32,7 +32,12 @@ from cortex_mem.engines.ledger.evidence import (
     tally,
 )
 from cortex_mem.engines.ledger.gate import evaluate
-from cortex_mem.engines.ledger.judge import ClaimJudge, ask_kept, judge_from_env
+from cortex_mem.engines.ledger.judge import (
+    ClaimJudge,
+    MissingRecordError,
+    ask_kept,
+    judge_from_env,
+)
 from cortex_mem.engines.ledger.matcher import DOWN, eligible, match_claim
 from cortex_mem.engines.ledger.model import Claim, Derived, Evidence, Memory
 from cortex_mem.engines.ledger.retrieve import handoff as retrieve_handoff
@@ -55,13 +60,17 @@ class LedgerEngine:
         self, config: Mapping[str, str] | None = None, judge: ClaimJudge | None = None
     ) -> None:
         """Parse `config` (string keys and values, see README); None or an
-        empty mapping means the defaults. Raises ValueError on an unknown
-        key or an out-of-range value.
+        empty mapping means the defaults.
 
         `judge` answers whether records state the same fact and agree
         (`judge.py`); None takes the one CORTEX_LEDGER_JUDGE_URL and
         CORTEX_LEDGER_JUDGE_MODEL configure, and without them the rules
-        decide alone."""
+        decide alone.
+
+        Raises:
+            ValueError: On an unknown key or an out-of-range value in
+                `config`, or, when `judge` is None, if only one of the two
+                judge variables is set or the URL is not http or https."""
         self._cfg = LedgerConfig.from_mapping(config)
         self._claim_judge: ClaimJudge | None = judge if judge is not None else judge_from_env()
 
@@ -244,9 +253,9 @@ class LedgerEngine:
     ) -> list[Decision]:
         """Spec section 6, `outcome` and `human_confirm`: add support or
         contradiction to the claims the refs name, when in scope. A verified
-        judgment counts for a claim only when it names the claim or its
-        canonical record (until an LLM judge says whether the claim's records
-        agree)."""
+        judgment that names neither the claim nor its canonical record counts
+        only when a judge says a record it names agrees with the canonical
+        record; without a judge it is skipped (`verified_not_canonical`)."""
         if event.scope == "org":
             # v0.1 covers personal and team only: an org judgment would let
             # other teams vote and hide the claim from team-scope handoffs
@@ -335,32 +344,46 @@ class LedgerEngine:
 
     def _same_fact(self, event: Event, claim_id: str, ctx: EngineContext, store: LedgerStore) -> bool:
         """With a judge: whether the record states the fact of the claim's canonical record.
-        Without one, the matcher's similarity is the answer."""
+        Without one, the matcher's similarity is the answer. Raises MissingRecordError when the
+        log does not hold the canonical record."""
         if self._claim_judge is None:
             return True
         claim = store.claim(claim_id)
         assert claim is not None, f"matcher returned unknown claim {claim_id!r}"
-        canonical = self._text(claim.canonical, ctx)
-        return canonical is None or ask_kept(self._claim_judge, store, "same", event.text, canonical)
+        canonical = self._canonical_text(claim, ctx)
+        return ask_kept(self._claim_judge, store, "same", event.text, canonical)
 
     def _named_agrees(self, event: Event, claim: Claim, ctx: EngineContext, store: LedgerStore) -> bool:
         """With a judge: whether some record of the claim the judgment names agrees
-        with the claim's canonical record, records asked in id order."""
+        with the claim's canonical record. Records are asked in id order, and the
+        first that agrees ends it. Raises MissingRecordError when the log does not
+        hold the canonical record or a named record."""
         assert self._claim_judge is not None
-        canonical = self._text(claim.canonical, ctx)
+        canonical = self._canonical_text(claim, ctx)
         named = sorted(
             ref for ref in event.refs if (m := store.memory(ref)) is not None and m.claim_id == claim.id
         )
-        for record in ctx.events.get(named):
-            if canonical is not None and ask_kept(self._claim_judge, store, "agrees", record.text, canonical):
-                return True
-        return False
+        found = {record.id: record for record in ctx.events.get(named)}
+        missing = [ref for ref in named if ref not in found]
+        if missing:
+            raise MissingRecordError(
+                f"records {missing!r} that {event.id!r} names are not in the log"
+            )
+        return any(
+            ask_kept(self._claim_judge, store, "agrees", found[ref].text, canonical)
+            for ref in named
+        )
 
     @staticmethod
-    def _text(event_id: str, ctx: EngineContext) -> str | None:
-        """The text of a record in the log, or None if the log does not hold it."""
-        found = ctx.events.get([event_id])
-        return found[0].text if found else None
+    def _canonical_text(claim: Claim, ctx: EngineContext) -> str:
+        """The text of the claim's canonical record. Raises MissingRecordError
+        when the log does not hold it."""
+        found = ctx.events.get([claim.canonical])
+        if not found:
+            raise MissingRecordError(
+                f"canonical record {claim.canonical!r} of claim {claim.id!r} is not in the log"
+            )
+        return found[0].text
 
     @staticmethod
     def _names_body(event: Event, claim: Claim) -> bool:

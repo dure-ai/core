@@ -186,9 +186,14 @@ class LedgerStore:
             self._s.put(key, claim_id)
 
     def verdict(self, digest: str) -> bool | None:
-        """A kept judge answer, or None if the judge was never asked this."""
-        raw: object = self._s.get(_k_verdict(digest))
-        return None if raw is None else raw is True
+        """A kept judge answer, or None if the judge was never asked this.
+        Raises ValueError when the kept value is not a bool: a corrupt state
+        must not read as a no."""
+        key = _k_verdict(digest)
+        raw: object = self._s.get(key)
+        if raw is None or isinstance(raw, bool):
+            return raw
+        raise ValueError(f"state value {key!r} is {raw!r}, not a bool")
 
     def put_verdict(self, digest: str, answer: bool) -> None:
         """Keep a judge answer."""

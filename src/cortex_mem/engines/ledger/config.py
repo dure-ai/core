@@ -79,9 +79,9 @@ class LedgerConfig:
         if pool < 1:
             raise ValueError("pool must be >= 1")
 
-        # Team knowledge needs a verified source by default: records in one claim are only known to
-        # be on one topic, not to agree (there is no judge yet), so a record with another value would
-        # otherwise supply the second vote.
+        # Team knowledge needs a verified source by default. Without a judge (judge.py), records in
+        # one claim are only known to be on one topic, not to agree, so a record with another value
+        # would otherwise supply the second vote. The default is the same with a judge.
         gate_defaults = {
             "personal": (2, 1, False, 0.0, 0.20),
             "team": (2, 1, True, 0.0, 0.15),

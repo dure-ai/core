@@ -13,31 +13,36 @@ The engine is constructed with no arguments by the server and the harness, so th
 is the only way in until the contract injects a model (docs/contract.md, section 6).
 
 Engines must be deterministic, and a model is not. Every verdict is kept in `ctx.state` under
-(model, prompt version, question, texts), so an event delivered again, or a later record with
-the same pair, reads the kept answer instead of asking. A replay from an empty state (a new
-`state_version`) asks again; at temperature 0 a model mostly, not always, answers the same, so
-compare runs by the judge they name. A failed or unreadable call raises `JudgeError`; the
-event is not decided by the rules instead, since that would mix two engines in one result.
+(judge name, question, texts), the name standing for the model, the endpoint and the prompt, so
+an event delivered again, or a later record with the same pair, reads the kept answer instead of
+asking. A replay from an empty state (a new `state_version`) asks again; at temperature 0 a
+model mostly, not always, answers the same, so compare runs by the judge they name. A failed or
+unreadable call raises `JudgeError`; the event is not decided by the rules instead, since that
+would mix two engines in one result. A record the judge must read that the log does not hold
+raises `MissingRecordError`, for the same reason.
 """
 
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
-from typing import Literal, Protocol, cast
+from typing import IO, Literal, Protocol, cast
 
 from cortex_mem.engines.ledger.store import LedgerStore
 
-PROMPT_VERSION = "1"
 ENV_URL = "CORTEX_LEDGER_JUDGE_URL"
 ENV_MODEL = "CORTEX_LEDGER_JUDGE_MODEL"
 ENV_KEY = "CORTEX_LEDGER_JUDGE_API_KEY"
 _TIMEOUT_SECONDS = 60
 _MAX_TOKENS = 5
+_TEMPERATURE = 0
+_SCHEMES = ("http://", "https://")
+_HASH_CHARS = 8
 
 Question = Literal["same", "agrees"]
 
@@ -63,8 +68,38 @@ _PROMPTS: dict[Question, str] = {
 }
 
 
+def _short_hash(value: object) -> str:
+    """The first hex digits of the SHA-256 of `value` as JSON."""
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
+    return hashlib.sha256(raw).hexdigest()[:_HASH_CHARS]
+
+
+# Everything in the request but the model and the notes: an edit to any of it changes the name,
+# so verdicts kept under the old prompt are not read as answers to the new one.
+PROMPT_VERSION = _short_hash([_SYSTEM, _PROMPTS, _TEMPERATURE, _MAX_TOKENS])
+
+
 class JudgeError(RuntimeError):
     """The judge could not be asked or gave no yes or no."""
+
+
+class MissingRecordError(JudgeError):
+    """A record the judge must read is not in the event log, so the question cannot be asked."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect, so the request and its Authorization header reach only `base_url`."""
+
+    def redirect_request(  # pyright: ignore[reportImplicitOverride]
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> None:
+        """None: urllib then raises the redirect as an HTTPError."""
 
 
 class ClaimJudge(Protocol):
@@ -82,20 +117,25 @@ class HttpJudge:
     """A model behind an OpenAI-compatible chat-completions endpoint (temperature 0)."""
 
     def __init__(self, base_url: str, model: str, api_key: str | None = None) -> None:
+        """Raises ValueError when `base_url` is not an http or https URL."""
+        if not base_url.lower().startswith(_SCHEMES):
+            raise ValueError(f"the ledger judge URL must start with http:// or https://, not {base_url!r}")
         self.base_url: str = base_url.rstrip("/")
         self.model: str = model
         self._api_key: str | None = api_key
+        self._opener: urllib.request.OpenerDirector = urllib.request.build_opener(_NoRedirect())
 
     @property
     def name(self) -> str:
-        """The model and the prompt version: either changes what the judge says."""
-        return f"{self.model}@{PROMPT_VERSION}"
+        """`model@<hash>`, the hash over the prompt and the endpoint: any of the three can change
+        what the judge says (the endpoint may serve another build under the same model name)."""
+        return f"{self.model}@{_short_hash([PROMPT_VERSION, self.base_url])}"
 
     def ask(self, question: Question, a: str, b: str) -> bool:
-        """One call; raises JudgeError on a transport error or a reply that is not yes or no."""
+        """One call; raises JudgeError on any failure to ask or a reply that is not yes or no."""
         body = {
             "model": self.model,
-            "temperature": 0,
+            "temperature": _TEMPERATURE,
             "max_tokens": _MAX_TOKENS,
             "messages": [
                 {"role": "system", "content": _SYSTEM},
@@ -105,17 +145,19 @@ class HttpJudge:
         headers = {"Content-Type": "application/json"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
-        request = urllib.request.Request(
-            self.base_url + "/chat/completions", json.dumps(body).encode(), headers
-        )
         try:
-            with urllib.request.urlopen(request, timeout=_TIMEOUT_SECONDS) as response:  # pyright: ignore[reportAny]
+            request = urllib.request.Request(
+                self.base_url + "/chat/completions", json.dumps(body).encode(), headers
+            )
+            with self._opener.open(request, timeout=_TIMEOUT_SECONDS) as response:  # pyright: ignore[reportAny]
                 raw = cast(bytes, response.read())  # pyright: ignore[reportAny]
             reply = cast(object, json.loads(raw))
         except urllib.error.HTTPError as exc:
             exc.close()  # an HTTPError holds the response open until closed
             raise JudgeError(f"judge {self.name} could not be asked (HTTP {exc.code})") from None
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException, RecursionError) as exc:
+            # OSError covers URLError and timeouts, ValueError a bad header or body, HTTPException
+            # a broken response, RecursionError a deeply nested body: none leaves an answer.
             raise JudgeError(f"judge {self.name} could not be asked ({type(exc).__name__})") from None
         return _read(_content(reply), self.name)
 
@@ -143,7 +185,8 @@ def _quoted(note: str) -> str:
 
 
 def _read(text: str, name: str) -> bool:
-    """A reply that is exactly yes or no (case and a final period aside); anything else is an error."""
+    """True for yes, False for no, once surrounding whitespace, case and trailing periods or
+    exclamation marks are set aside; any other reply raises JudgeError."""
     word = text.strip().lower().rstrip(".!")
     if word in ("yes", "no"):
         return word == "yes"
@@ -154,7 +197,8 @@ def judge_from_env(environ: Mapping[str, str] | None = None) -> HttpJudge | None
     """The judge the environment configures, or None when it configures none.
 
     Raises:
-        ValueError: If only one of CORTEX_LEDGER_JUDGE_URL and CORTEX_LEDGER_JUDGE_MODEL is set.
+        ValueError: If only one of CORTEX_LEDGER_JUDGE_URL and CORTEX_LEDGER_JUDGE_MODEL is set,
+            or the URL is not an http or https URL.
     """
     env = os.environ if environ is None else environ
     url, model = env.get(ENV_URL, ""), env.get(ENV_MODEL, "")
