@@ -13,6 +13,20 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      pg:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: cortex
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CORTEX_TEST_PG_URL: postgresql://postgres:cortex@localhost:5432/postgres
     strategy:
       fail-fast: false
       matrix:
@@ -23,4 +37,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
-      - run: uv run pytest -q
+      # Lint and type checks run once, on the lowest supported version (pyproject targets 3.12).
+      - if: matrix.python == '3.12'
+        run: uv run ruff check src server/src tests server/tests conftest.py scripts
+      - if: matrix.python == '3.12'
+        run: uv run basedpyright src server/src
+      - run: uv run pytest -q -W error
