@@ -14,7 +14,10 @@ person. None of it depends on what an agent chose to report.
         Install a commit-msg hook in this repository. On every commit it adds
         "Cortex-Recalled: <id>" for each piece of team knowledge the
         committer was handed in this repo since the previous commit. The
-        hook keeps the configuration of the shell that installs it.
+        hook keeps the store configuration of the shell that installs it
+        (CORTEX_DB_URL included, so the hook file is readable by its owner
+        only). It turns the embedder off (no key is written): naming what was
+        handed over only reads the store.
 
     cortex-mem to-review <rev-range>
         The knowledge named in Cortex-Recalled trailers of the range, with
@@ -28,8 +31,9 @@ person. None of it depends on what an agent chose to report.
         record the reviewer vouches for, and the old item is rejected.
         CORTEX_USER is the reviewer. (approve is accepted for keep.)
 
-Configuration is the server's (CORTEX_TEAM, CORTEX_USER, CORTEX_DB_PATH,
-CORTEX_ENGINE, CORTEX_REPO, ...). Prints one JSON object.
+Configuration is the server's (CORTEX_TEAM, CORTEX_USER, CORTEX_DB_URL or
+CORTEX_DB_PATH, CORTEX_EMBEDDER, CORTEX_ENGINE, CORTEX_REPO, ...), and the
+service is built the same way as the server's. Prints one JSON object.
 
 Nothing here checks who runs it: whoever can write the database can. Keep
 this command out of what agents are allowed to run.
@@ -46,12 +50,17 @@ import sys
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import Any, cast
+
+from cortex_mem.contract import Outcome
 
 from .server import RECALLED_TRAILER, TRAILER, Service, service_from_env
 
 _HOOK_MARK = "# installed by cortex-mem install-hook"
-_ENV = ("CORTEX_TEAM", "CORTEX_USER", "CORTEX_DB_PATH", "CORTEX_ENGINE", "CORTEX_REPO", "CORTEX_RECORD_SCOPE",
-        "CORTEX_REPO_SCOPES")
+# What the hook keeps from the installing shell: who and where, and how to reach the store.
+_ENV = ("CORTEX_TEAM", "CORTEX_USER", "CORTEX_DB_URL", "CORTEX_DB_PATH", "CORTEX_DB_LOCK_TIMEOUT",
+        "CORTEX_VECTOR_INDEX", "CORTEX_ENGINE", "CORTEX_REPO", "CORTEX_RECORD_SCOPE", "CORTEX_REPO_SCOPES",
+        "CORTEX_MAX_FAILURES")
 
 
 def _git(*args: str, cwd: str | None = None) -> str:
@@ -76,14 +85,17 @@ def commit_records(rev_range: str, cwd: str | None = None) -> list[tuple[str, li
     return [(sha, ids) for sha, _, ids in _trailers(TRAILER, rev_range, cwd)]
 
 
-def confirm_commits(service: Service, rev_range: str, outcome: str, cwd: str | None = None, text: str = "") -> dict:
-    reported, unknown = [], []
+def confirm_commits(
+    service: Service, rev_range: str, outcome: Outcome, cwd: str | None = None, text: str = ""
+) -> dict[str, Any]:
+    reported: list[dict[str, Any]] = []
+    unknown: list[str] = []
     for sha, ids in commit_records(rev_range, cwd):
         known = {e.id for e in service.runtime.events.get(ids) if e.kind == "record"}
         unknown += [i for i in ids if i not in known]
         refs = [i for i in ids if i in known]
         if refs:
-            result = service.report_outcome(outcome, refs, text, signal="test", rev=sha)  # type: ignore[arg-type]
+            result = service.report_outcome(outcome, refs, text, signal="test", rev=sha)
             reported.append({"commit": sha, "records": refs, "outcome": outcome, "id": result["id"]})
     return {"reported": reported, "unknown_records": unknown}
 
@@ -116,7 +128,7 @@ def add_recalled(service: Service, message_file: str, cwd: str | None = None) ->
     return ids
 
 
-def install_hook(cwd: str | None = None) -> dict:
+def install_hook(cwd: str | None = None) -> dict[str, Any]:
     hooks = Path(_git("rev-parse", "--git-path", "hooks", cwd=cwd).strip())
     if not hooks.is_absolute():
         hooks = Path(cwd or ".") / hooks
@@ -125,21 +137,22 @@ def install_hook(cwd: str | None = None) -> dict:
         raise SystemExit(f"cortex-mem: {hook} exists and is not ours; add `cortex-mem commit-msg \"$1\"` to it yourself")
     exe = shutil.which("cortex-mem") or sys.argv[0]
     env = "".join(f"export {k}={shlex.quote(os.environ[k])}\n" for k in _ENV if os.environ.get(k))
+    env += "export CORTEX_EMBEDDER=none\n"  # reading what was handed needs no embedding, nor its key
     hooks.mkdir(parents=True, exist_ok=True)
     # A failure here must never stop a commit.
     hook.write_text(f"#!/bin/sh\n{_HOOK_MARK}\n{env}{shlex.quote(str(Path(exe).resolve()))} commit-msg \"$1\" "
                     ">/dev/null 2>&1 || true\n")
-    hook.chmod(0o755)
+    hook.chmod(0o700)  # it may hold CORTEX_DB_URL, password included
     return {"installed": str(hook)}
 
 
-def to_review(service: Service, rev_range: str, cwd: str | None = None) -> dict:
-    commits: dict[str, list[dict]] = {}
+def to_review(service: Service, rev_range: str, cwd: str | None = None) -> dict[str, Any]:
+    commits: dict[str, list[dict[str, Any]]] = {}
     for sha, subject, ids in _trailers(RECALLED_TRAILER, rev_range, cwd):
         for id in ids:
             commits.setdefault(id, []).append({"commit": sha, "subject": subject})
     items = {k.id: k for k in service.runtime.knowledge.get(list(commits))}
-    reports: dict[str, list[dict]] = {}
+    reports: dict[str, list[dict[str, Any]]] = {}
     for _, e in service.runtime.events.since(0):
         if e.kind == "outcome" and (e.signal or "self") == "self":
             for ref in e.refs:
@@ -153,7 +166,7 @@ def to_review(service: Service, rev_range: str, cwd: str | None = None) -> dict:
 
 
 def review(service: Service, ref: str, verdict: str, text: str = "", commit: str | None = None,
-           cwd: str | None = None) -> dict:
+           cwd: str | None = None) -> dict[str, Any]:
     if verdict == "replace":
         if not commit:
             raise SystemExit("cortex-mem: review ... replace needs --commit <sha>")
@@ -165,12 +178,12 @@ def review(service: Service, ref: str, verdict: str, text: str = "", commit: str
         new = service.record(body, scope=old[0].scope if old else None, refs=[ref], rev=sha, signal="human")
         out = service.report_outcome("failure", [ref], text or f"replaced by commit {sha[:12]}", signal="human", rev=sha)
         return {"rejected": ref, "outcome": out["id"], "record": new["id"], "commit": sha}
-    outcome = "success" if verdict in ("keep", "approve") else "failure"
-    return service.report_outcome(outcome, [ref], text, signal="human")  # type: ignore[arg-type]
+    outcome: Outcome = "success" if verdict in ("keep", "approve") else "failure"
+    return service.report_outcome(outcome, [ref], text, signal="human")
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog="cortex-mem", description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(prog="cortex-mem", description=(__doc__ or "").splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     cc = sub.add_parser("confirm-commits", help="report a test run for the records named in commit trailers")
     cc.add_argument("rev_range")
@@ -188,11 +201,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     rv.add_argument("--commit")
     args = parser.parse_args(argv)
     if args.command == "install-hook":
-        result: dict = install_hook()
+        result: dict[str, Any] = install_hook()
     else:
         service = service_from_env()
         if args.command == "confirm-commits":
-            result = confirm_commits(service, args.rev_range, args.outcome, text=args.text)
+            result = confirm_commits(service, args.rev_range, cast(Outcome, args.outcome), text=args.text)
         elif args.command == "commit-msg":
             result = {"recalled": add_recalled(service, args.message_file)}
         elif args.command == "to-review":

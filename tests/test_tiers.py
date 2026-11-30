@@ -1,11 +1,15 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from cortex_mem.contract import Caller, Demote, Engine, Event
 from cortex_mem.engines.tiers import RuleJudge, TierEngine, knowledge_only
 from cortex_mem.runtime import Runtime
-from cortex_mem.store.memory import InMemoryEventStore, InMemoryKnowledgeBase, InMemoryStateBackend
+from cortex_mem.store.memory import (
+    InMemoryEventStore,
+    InMemoryKnowledgeBase,
+    InMemoryStateBackend,
+)
 
-T0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
+T0 = datetime(2026, 11, 1, tzinfo=UTC)
 DAY = timedelta(days=1)
 FACT = "배포는 main 브랜치 태그로만 한다"
 OTHER = "배포는 release 브랜치에서 수동으로 한다"
