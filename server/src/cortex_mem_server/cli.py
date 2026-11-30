@@ -14,10 +14,11 @@ person. None of it depends on what an agent chose to report.
         Install a commit-msg hook in this repository. On every commit it adds
         "Cortex-Recalled: <id>" for each piece of team knowledge the
         committer was handed in this repo since the previous commit. The
-        hook keeps the store configuration of the shell that installs it
-        (CORTEX_DB_URL included, so the hook file is readable by its owner
-        only). It turns the embedder off (no key is written): naming what was
-        handed over only reads the store.
+        hook keeps the store configuration of the shell that installs it, but
+        never a secret: CORTEX_DB_URL (it holds the PostgreSQL password) is
+        read from the environment of the shell that commits, so set it there
+        when the store is PostgreSQL. It turns the embedder off (no key is
+        written): naming what was handed over only reads the store.
 
     cortex-mem to-review <rev-range>
         The knowledge named in Cortex-Recalled trailers of the range, with
@@ -58,7 +59,9 @@ from .server import RECALLED_TRAILER, TRAILER, Service, service_from_env
 
 _HOOK_MARK = "# installed by cortex-mem install-hook"
 # What the hook keeps from the installing shell: who and where, and how to reach the store.
-_ENV = ("CORTEX_TEAM", "CORTEX_USER", "CORTEX_DB_URL", "CORTEX_DB_PATH", "CORTEX_DB_LOCK_TIMEOUT",
+# CORTEX_DB_URL is left out on purpose: it carries the password, so the hook reads it from the
+# committing shell instead of keeping a copy on disk.
+_ENV = ("CORTEX_TEAM", "CORTEX_USER", "CORTEX_DB_PATH", "CORTEX_DB_LOCK_TIMEOUT",
         "CORTEX_VECTOR_INDEX", "CORTEX_ENGINE", "CORTEX_REPO", "CORTEX_RECORD_SCOPE", "CORTEX_REPO_SCOPES",
         "CORTEX_MAX_FAILURES")
 
@@ -142,7 +145,7 @@ def install_hook(cwd: str | None = None) -> dict[str, Any]:
     # A failure here must never stop a commit.
     hook.write_text(f"#!/bin/sh\n{_HOOK_MARK}\n{env}{shlex.quote(str(Path(exe).resolve()))} commit-msg \"$1\" "
                     ">/dev/null 2>&1 || true\n")
-    hook.chmod(0o700)  # it may hold CORTEX_DB_URL, password included
+    hook.chmod(0o755)
     return {"installed": str(hook)}
 
 

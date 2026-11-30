@@ -819,13 +819,16 @@ def test_install_hook_writes_a_hook_that_never_blocks_a_commit(tmp_path, monkeyp
     git(tmp_path, "init", "-q")
     monkeypatch.setenv("CORTEX_TEAM", "t1")
     monkeypatch.setenv("CORTEX_DB_PATH", str(tmp_path / "missing-dir" / "x.db"))
+    monkeypatch.setenv("CORTEX_DB_URL", "postgresql://cortex:s3cret@db.example:5432/cortex")
 
     hook = install_hook(cwd=str(tmp_path))["installed"]
 
     with open(hook) as f:
         text = f.read()
     assert "commit-msg" in text and "CORTEX_TEAM=t1" in text and text.rstrip().endswith("|| true")
-    assert "CORTEX_EMBEDDER=none" in text and os.stat(hook).st_mode & 0o077 == 0  # it may hold the DB URL
+    assert "CORTEX_EMBEDDER=none" in text
+    # The password never goes on disk: the hook reads CORTEX_DB_URL from the committing shell.
+    assert "CORTEX_DB_URL" not in text and "s3cret" not in text
     commit(tmp_path, "still commits")
     install_hook(cwd=str(tmp_path))  # reinstalling over our own hook is fine
 
