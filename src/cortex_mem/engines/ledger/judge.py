@@ -9,6 +9,9 @@
 
 The judge is on when CORTEX_LEDGER_JUDGE_URL and CORTEX_LEDGER_JUDGE_MODEL are both set (an
 OpenAI-compatible chat endpoint; CORTEX_LEDGER_JUDGE_API_KEY optional), off when neither is.
+CORTEX_LEDGER_JUDGE_EXTRA_BODY (optional) is a JSON object merged into every request, for a
+server's own options: local models that think by default need it turned off, or the thinking
+uses up the few tokens the judge allows and the answer comes back empty.
 The engine is constructed with no arguments by the server and the harness, so the environment
 is the only way in until the contract injects a model (docs/contract.md, section 6).
 
@@ -38,11 +41,14 @@ from cortex_mem.engines.ledger.store import LedgerStore
 ENV_URL = "CORTEX_LEDGER_JUDGE_URL"
 ENV_MODEL = "CORTEX_LEDGER_JUDGE_MODEL"
 ENV_KEY = "CORTEX_LEDGER_JUDGE_API_KEY"
+ENV_EXTRA_BODY = "CORTEX_LEDGER_JUDGE_EXTRA_BODY"
 _TIMEOUT_SECONDS = 60
 _MAX_TOKENS = 5
 _TEMPERATURE = 0
 _SCHEMES = ("http://", "https://")
 _HASH_CHARS = 8
+# Keys the judge sets itself; extra options must not change them.
+_OWN_KEYS = frozenset({"model", "messages", "temperature", "max_tokens"})
 
 Question = Literal["same", "agrees"]
 
@@ -116,20 +122,30 @@ class ClaimJudge(Protocol):
 class HttpJudge:
     """A model behind an OpenAI-compatible chat-completions endpoint (temperature 0)."""
 
-    def __init__(self, base_url: str, model: str, api_key: str | None = None) -> None:
-        """Raises ValueError when `base_url` is not an http or https URL."""
+    def __init__(
+        self, base_url: str, model: str, api_key: str | None = None, extra_body: Mapping[str, object] | None = None
+    ) -> None:
+        """Raises ValueError when `base_url` is not an http or https URL, or `extra_body` sets a key
+        the judge sets itself."""
         if not base_url.lower().startswith(_SCHEMES):
             raise ValueError(f"the ledger judge URL must start with http:// or https://, not {base_url!r}")
+        if own := sorted(_OWN_KEYS & set(extra_body or {})):
+            raise ValueError(f"{ENV_EXTRA_BODY} must not set {', '.join(own)}: the judge sets them itself")
         self.base_url: str = base_url.rstrip("/")
         self.model: str = model
+        self.extra_body: dict[str, object] = dict(extra_body or {})
         self._api_key: str | None = api_key
         self._opener: urllib.request.OpenerDirector = urllib.request.build_opener(_NoRedirect())
 
     @property
     def name(self) -> str:
-        """`model@<hash>`, the hash over the prompt and the endpoint: any of the three can change
-        what the judge says (the endpoint may serve another build under the same model name)."""
-        return f"{self.model}@{_short_hash([PROMPT_VERSION, self.base_url])}"
+        """`model@<hash>`, the hash over the prompt, the endpoint and any extra options: each can
+        change what the judge says (the endpoint may serve another build under the same model
+        name). Without extra options the hash is the one it was before they existed."""
+        parts: list[object] = [PROMPT_VERSION, self.base_url]
+        if self.extra_body:
+            parts.append(self.extra_body)
+        return f"{self.model}@{_short_hash(parts)}"
 
     def ask(self, question: Question, a: str, b: str) -> bool:
         """One call; raises JudgeError on any failure to ask or a reply that is not yes or no."""
@@ -141,6 +157,7 @@ class HttpJudge:
                 {"role": "system", "content": _SYSTEM},
                 {"role": "user", "content": _PROMPTS[question].format(a=_quoted(a), b=_quoted(b))},
             ],
+            **self.extra_body,
         }
         headers = {"Content-Type": "application/json"}
         if self._api_key:
@@ -198,7 +215,8 @@ def judge_from_env(environ: Mapping[str, str] | None = None) -> HttpJudge | None
 
     Raises:
         ValueError: If only one of CORTEX_LEDGER_JUDGE_URL and CORTEX_LEDGER_JUDGE_MODEL is set,
-            or the URL is not an http or https URL.
+            the URL is not an http or https URL, or CORTEX_LEDGER_JUDGE_EXTRA_BODY is not a JSON
+            object or sets a key the judge sets itself.
     """
     env = os.environ if environ is None else environ
     url, model = env.get(ENV_URL, ""), env.get(ENV_MODEL, "")
@@ -206,7 +224,20 @@ def judge_from_env(environ: Mapping[str, str] | None = None) -> HttpJudge | None
         return None
     if not url or not model:
         raise ValueError(f"set both {ENV_URL} and {ENV_MODEL} for the ledger judge, or neither")
-    return HttpJudge(url, model, env.get(ENV_KEY) or None)
+    return HttpJudge(url, model, env.get(ENV_KEY) or None, _extra_body(env.get(ENV_EXTRA_BODY, "")))
+
+
+def _extra_body(raw: str) -> dict[str, object]:
+    """CORTEX_LEDGER_JUDGE_EXTRA_BODY as a dict; empty when unset. Raises ValueError otherwise."""
+    if not raw.strip():
+        return {}
+    try:
+        value = cast(object, json.loads(raw))
+    except ValueError:
+        raise ValueError(f"{ENV_EXTRA_BODY} must be a JSON object") from None
+    if isinstance(value, dict):
+        return cast(dict[str, object], value)
+    raise ValueError(f"{ENV_EXTRA_BODY} must be a JSON object, not {type(value).__name__}")
 
 
 def ask_kept(judge: ClaimJudge, store: LedgerStore, question: Question, a: str, b: str) -> bool:
