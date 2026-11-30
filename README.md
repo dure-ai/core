@@ -69,17 +69,35 @@ claude mcp add cortex-mem -s local -e CORTEX_REPO=acme/api -e CORTEX_TEAM=paymen
 | `CORTEX_TEAM` | **필수** | 기록자의 팀. 없으면 서버가 시작하지 않는다 |
 | `CORTEX_USER` | OS 사용자(경고를 남김) | 기록자 |
 | `CORTEX_AGENT` | 없음 | 클라이언트 이름(예: `claude-code`) |
-| `CORTEX_REPO` | 없음 | 이 프로젝트의 저장소(예: `acme/api`). 저장소별 공개 범위는 이 값으로만 정해진다. 기록·불러오기·결과 보고의 기본 `repo`(근거 위치, 질문한 곳)도 되며, 도구 인자 `repo`는 이 위치만 바꾸고 공개 범위는 바꾸지 못한다 |
+| `CORTEX_REPO` | 없음 | 이 프로젝트의 저장소(예: `acme/api`). 저장소별 공개 범위는 이 값으로만 정해진다. 기록·결과 보고의 기본 `repo`(근거 위치)도 되며, 도구 인자 `repo`는 이 위치만 바꾸고 공개 범위는 바꾸지 못한다. 설정되어 있으면 `recall`은 에이전트가 넘긴 `repo`를 쓰지 않고 이 값으로 묻는다 |
 | `CORTEX_ENGINE` | `promote_all` | `promote_all` \| `no_memory` \| `모듈:팩토리` |
 | `CORTEX_RECORD_SCOPE` | `personal` | 기록의 기본 공개 범위 |
 | `CORTEX_REPO_SCOPES` | 없음 | 저장소별 기본 범위. `acme/*=team,acme/handbook=org`처럼 쉼표로 구분, 먼저 맞는 것이 적용 |
 | `CORTEX_MAX_FAILURES` | `3` | 엔진이 같은 이벤트에서 이만큼 실패하면 그 이벤트를 건너뛰고 로그를 남긴다 |
 
-공개 범위는 에이전트가 아니라 서버 설정이 정한다. 에이전트는 `scope`로 기본값보다 좁히는 것만 할 수 있고(예: 팀 저장소에서 `personal` 메모), 넓히려 하면 기본값이 쓰인다. `recall`은 기본으로 볼 수 있는 범위 전체(본인·팀·조직)를 찾고, `repo`·`context`(예: `{"service": "api"}`)로 질문한 곳을 엔진에 알린다. `report_outcome`은 기본으로 판정 대상 지식을 볼 수 있는 범위에 남는다(팀 지식에 대한 실패 보고는 팀에 보여야 강등 근거가 된다). 대상이 지식 항목이 아니면 저장소 설정을 따른다. 그 범위가 저장소 설정보다 넓으면 판정(`outcome`·`signal`·`refs`)만 남고 에이전트가 쓴 `text`는 저장하지 않는다(응답과 이벤트의 `text_redacted`). 에이전트의 결과 보고는 `signal` 인자와 상관없이 자기 판정(`self`)으로 남는다(응답의 `signal`).
+공개 범위는 에이전트가 아니라 서버 설정이 정한다. 에이전트는 `scope`로 기본값보다 좁히는 것만 할 수 있고(예: 팀 저장소에서 `personal` 메모), 넓히려 하면 기본값이 쓰인다. `recall`은 기본으로 볼 수 있는 범위 전체(본인·팀·조직)를 찾고, `context`(예: `{"service": "api"}`)로 질문한 곳을 엔진에 알린다. 어느 저장소에서 묻는지는 `CORTEX_REPO`가 정한다: 설정되어 있으면 도구 인자 `repo`와 `context`의 `repo` 키는 쓰지 않는다(에이전트가 지어낸 저장소가 새 지식을 숨긴 적이 있다). `record_episode`의 `conditions`에 설정과 다른 `repo`가 있으면 기록을 거부하고 이유를 돌려준다. `report_outcome`은 기본으로 판정 대상 지식을 볼 수 있는 범위에 남는다(팀 지식에 대한 실패 보고는 팀에 보여야 강등 근거가 된다). 대상이 지식 항목이 아니면 저장소 설정을 따른다. 그 범위가 저장소 설정보다 넓으면 판정(`outcome`·`signal`·`refs`)만 남고 에이전트가 쓴 `text`는 저장하지 않는다(응답과 이벤트의 `text_redacted`). 에이전트의 결과 보고는 `signal` 인자와 상관없이 자기 판정(`self`)으로 남는다(응답의 `signal`). 테스트 결과와 사람의 판정은 아래 `cortex-mem` 명령으로만 들어온다.
 
 엔진이 실패해도 도구는 멈추지 않는다. 기록이 저장됐지만 엔진에 전달되지 못하면 `delivered: false`로 응답하고(다시 기록할 필요 없음, 나중에 전달됨), 같은 이벤트에서 `CORTEX_MAX_FAILURES`번 실패하면 그 이벤트를 건너뛰고 stderr에 남긴다.
 
 `record_episode`와 `report_outcome`의 응답에는 `delivered`(엔진이 이 이벤트를 받았는지)와 `pending`(커서 뒤에 남은 이벤트 수, 다른 세션의 것 포함)이 있다. `pending`은 정수이고, 읽다가 실패하면 `null`이다(그 경우 `delivered`는 `false`이며, 기록은 이미 저장됐다).
+
+`record_episode`는 커밋 메시지 끝에 넣을 꼬리표 `commit_trailer`(`Cortex-Record: <id>`)도 돌려준다. CI가 그 커밋을 시험하면 이 기록에 테스트 결과가 들어간다. 같은 주제의 팀 지식이 있으면 `related`로 돌려주고, `next`에 대체하는 방법을 적는다: `report_outcome(outcome="failure", refs=[옛 id], replaced_by=<내 기록 id>)`. 응답의 `restated`는 내 기록을 옛 지식을 인용하는 새 기록으로 다시 적은 것의 id다. 옛 지식은 새 기록이 테스트나 리뷰를 통과할 때까지 남는다. 인용한 적 없는 기억을 `failure`로 보고하면 `next`가 무엇이 맞는지 기록하라고 안내한다.
+
+## 외부 신호: `cortex-mem` 명령
+
+에이전트의 말은 MCP 도구로 들어와 늘 `self`다. 테스트 결과(`test`)와 사람의 판정(`human`)은 CI와 리뷰어가 `cortex-mem` 명령으로 넣는다. 설정은 서버와 같다(`CORTEX_TEAM`, `CORTEX_USER`, `CORTEX_DB_URL` 또는 `CORTEX_DB_PATH`, `CORTEX_EMBEDDER`, `CORTEX_REPO`, ...). 결과는 JSON 한 줄로 출력한다.
+
+```bash
+cortex-mem confirm-commits <범위> --outcome success|failure   # CI: Cortex-Record 꼬리표가 가리키는 기록에 test 신호(rev=커밋)
+cortex-mem install-hook                                       # commit-msg 훅: 직전 커밋 이후 건네받은 팀 지식을 Cortex-Recalled 꼬리표로
+cortex-mem to-review <범위>                                    # 그 꼬리표의 지식과 커밋: 리뷰어가 볼 목록
+cortex-mem review <id> keep|reject [--text 이유]               # 사람의 판정(human 신호). CORTEX_USER가 리뷰어
+cortex-mem review <id> replace --commit <sha>                 # 커밋 메시지를 리뷰어가 보증하는 기록으로 만들고 옛 지식을 내린다
+```
+
+- 훅은 설치한 셸의 저장소 설정(`CORTEX_DB_URL` 포함)을 파일에 적으므로 소유자만 읽을 수 있게 만든다. 임베더는 끈다(키를 적지 않는다): 건네받은 것을 읽기만 한다. 훅이 실패해도 커밋은 막지 않는다.
+- **이 명령을 누가 실행하는지 확인하지 않는다.** DB에 쓸 수 있으면 누구나 `test`·`human` 신호를 넣을 수 있다. 에이전트의 허용 명령에 넣지 않는다.
+- amend는 작성 시각으로 알아본다(`--amend --reset-author`는 새 커밋으로 보인다). 대체 선언(`replaced_by`)은 TierEngine만 이해한다.
 
 ## PostgreSQL
 
@@ -166,7 +184,7 @@ uv run python scripts/sqlite_to_pg.py ~/.cortex-mem/cortex.db postgresql://user:
 한계:
 
 - core 묶음(임베딩이 없으면 글자 비교)은 경쟁하는 사실도 한 주장으로 묶을 수 있다. 조건이 다른 기록과 내려간 주장에 붙는 기록만 나눈다. 묶인 기록은 내용과 상관없이 지지 표가 되므로, 팀 범위는 기본으로 검증된 지지가 있어야 승격한다(`gate.team.require_verified`). 이것을 끄면 값만 다른 기록(포트 8080과 9090 같은)이 두 번째 표가 되어 먼저 쓴 본문이 지식이 될 수 있다. 같은 이유로, 검증된 판정은 주장 id나 그 주장의 대표 기록(지식 본문이 된 기록)을 가리킬 때만 센다. 다른 기록(9090)을 검증한 것은 대표 본문(8080)에 대해 아무것도 말하지 않으므로, 지지로도 반박으로도 세지 않고 `verified_not_canonical`로 남긴다. 이것이 판정 없이 엔진이 하는 일이다. 모델 판정을 켜면 같은 사실이 아닌 기록은 새 주장을 열고, 대표가 아닌 기록에 대한 검증된 판정은 그 기록이 대표 기록과 맞는다고 판정될 때 센다(위 모델 판정). 팀 범위의 `gate.team.require_verified` 기본값은 판정이 있어도 그대로다. 판정이 없으면 지식의 `sources`에는 주장에 붙은 지지 기록이 모두 들어가므로 다른 값의 기록(9090)도 함께 나온다. 그때 `sources`를 그 본문에 동의한 기록으로 읽으면 안 된다.
-- MCP 서버는 기록과 결과를 모두 `signal="self"`로 저장하고 `human_confirm` 도구가 없다. 그래서 서버로 이 엔진을 쓰면 검증된 지지가 들어올 길이 없어, 기본 설정에서는 팀 범위 주장이 지식이 되지 않는다(여러 사람이 기록하고 recall해서 성공을 보고해도 `provisional`에 머문다). 개인 범위는 세션 수로 승격된다. v0.1에서는 의도한 기본값이다.
+- MCP 도구는 기록과 결과를 모두 `signal="self"`로 저장하고 `human_confirm` 도구가 없다. 검증된 신호는 `cortex-mem` 명령의 `test`·`human` outcome으로만 들어온다. 그 명령 없이 서버로 이 엔진을 쓰면 검증된 지지가 들어올 길이 없어, 기본 설정에서는 팀 범위 주장이 지식이 되지 않는다(여러 사람이 기록하고 recall해서 성공을 보고해도 `provisional`에 머문다). 개인 범위는 세션 수로 승격된다. v0.1에서는 의도한 기본값이다.
 - 임베딩이 없으면 서로 다른 사람의 기록을 글자만으로는 거의 묶지 못한다.
 - v0.1 범위는 personal·team이고 org 범위 기록은 주장을 만들지 않는다.
 - 고위험 단어가 든 본문은 그 본문이 대표가 된 뒤의 사람 확인이 있어야 지식이 된다.
@@ -241,7 +259,7 @@ CORTEX_EMBEDDER=hash CORTEX_GROUP_THRESHOLD=0.8 uv run --directory /path/to/core
 3. 테스트 단계가 그 답을 실행하고, 실패를 답 기록과 `refs`의 기억에만 `report_outcome`으로 보고한다. 에이전트는 판정하지 않는다.
 4. carol이 다시 `recall`하면 낡은 명령은 빠지고, 인용되지 않은 팁은 남는다.
 
-데모의 테스트 단계는 MCP 서버를 거쳐 보고하므로 판정은 `signal="self"`로 저장된다. 엔진은 실패 보고면 신호와 상관없이 강등한다. 진짜 `test` 신호는 MCP 밖의 입력 경로(CI 명령 등)가 생기면 쓴다.
+데모의 테스트 단계는 MCP 서버를 거쳐 보고하므로 판정은 `signal="self"`로 저장된다. 엔진은 실패 보고면 신호와 상관없이 강등한다. 진짜 `test` 신호는 MCP 밖의 `cortex-mem confirm-commits`(CI)로 넣는다.
 
 core 폴더에서 실행한다. 마지막 줄이 `RESULT: PASS ...`이면 성공이다.
 

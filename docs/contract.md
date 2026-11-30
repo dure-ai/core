@@ -272,6 +272,8 @@ personal 기록 여러 개로 팀 지식을 만드는 것(롤업)을 v0.1에서 
 - outcome(결과 보고)의 scope 기본값은 **판정 대상 지식의 범위**다. 그래야 팀 지식을 강등하는 근거가 된다. 에이전트는 좁히는 것만 할 수 있다. 하니스처럼 scope를 직접 정하는 호출자는 팀 지식에 대한 결과 이벤트를 team으로 넣어야 강등이 일어난다.
 - 그 범위가 설정된 저장소의 정책보다 넓으면(예: personal 정책 저장소에서 org 지식을 판정) 서버는 판정(`outcome`·`signal`·`refs`)만 남기고 `text`를 비운 뒤 `text_redacted=True`로 표시한다. 강등에 필요한 건 판정이고, 에이전트가 쓴 본문(경로, 내부 사정)은 저장소 정책을 따른다. refs에 범위가 다른 항목이 섞이면 가장 넓은 범위 하나로 남는다.
 - 서버는 에이전트가 MCP로 보낸 outcome을 record처럼 `signal="self"`로 남긴다. 도구 인자 `signal`은 받기만 하고 쓰지 않는다. 에이전트가 `test`라고 적어 테스트를 거치지 않은 기억을 올리는 것을 막기 위해서다. `test`·`review`·`human`·`doc` 판정은 그 주체가 직접 보고하는 경로(하니스 세계, 이후 CI 보고)로만 들어온다.
+- 서버 패키지의 `cortex-mem` 명령이 그런 경로다. `confirm-commits`는 커밋의 `Cortex-Record` 꼬리표가 가리키는 기록에 `signal="test"` outcome(`rev`=커밋)을, `review`는 `signal="human"` outcome을 넣는다(`replace`는 커밋 메시지를 `signal="human"` record로 넣고 옛 항목에 failure를 보고한다). 이 명령은 실행자를 확인하지 않는다: 저장소에 쓸 수 있으면 누구나 실행할 수 있다.
+- 설정된 저장소(`CORTEX_REPO`)가 있으면 recall의 `Caller.repo`는 그 값이고, 에이전트가 넘긴 `repo`(인자, `context`의 `repo` 키)는 쓰지 않는다. record의 `conditions`에 설정과 다른 `repo`가 있으면 서버가 거부한다.
 
 ## 4. 하니스
 
