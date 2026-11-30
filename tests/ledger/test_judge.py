@@ -17,6 +17,7 @@ from cortex_mem.contract import EngineContext
 from cortex_mem.engines.ledger import LedgerEngine
 from cortex_mem.engines.ledger import judge as judge_module
 from cortex_mem.engines.ledger.judge import (
+    ENV_EXTRA_BODY,
     ENV_MODEL,
     ENV_URL,
     PROMPT_VERSION,
@@ -249,6 +250,51 @@ def test_the_environment_takes_only_an_http_or_https_url(url: str) -> None:
     # Act / Assert
     with pytest.raises(ValueError, match="http:// or https://"):
         _ = judge_from_env({ENV_URL: url, ENV_MODEL: "q"})
+
+
+def test_extra_body_goes_into_every_request(server: _Server) -> None:
+    # Arrange: a local server whose model thinks unless the request turns it off
+    server.replies += [(200, "yes")]
+    judge = judge_from_env({ENV_URL: server.url, ENV_MODEL: "qwen", ENV_EXTRA_BODY: '{"reasoning_effort": "none"}'})
+
+    # Act
+    assert judge is not None
+    answer = judge.ask("same", "a", "b")
+
+    # Assert
+    body = server.requests[0][0]
+    assert answer is True
+    assert body["reasoning_effort"] == "none"
+    assert body["model"] == "qwen" and body["max_tokens"] == judge_module._MAX_TOKENS  # pyright: ignore[reportPrivateUsage]
+
+
+def test_extra_body_is_part_of_the_judge_name_and_unset_keeps_it() -> None:
+    # Arrange
+    url = "http://127.0.0.1:8082/v1"
+
+    # Act
+    plain = HttpJudge(url, "q").name
+    unset = judge_from_env({ENV_URL: url, ENV_MODEL: "q"})
+    empty = judge_from_env({ENV_URL: url, ENV_MODEL: "q", ENV_EXTRA_BODY: ""})
+    off = judge_from_env({ENV_URL: url, ENV_MODEL: "q", ENV_EXTRA_BODY: '{"reasoning_effort": "none"}'})
+    spaced = judge_from_env({ENV_URL: url, ENV_MODEL: "q", ENV_EXTRA_BODY: '{ "reasoning_effort" : "none" }'})
+
+    # Assert: an existing setup keeps its name, so its state is not rebuilt
+    assert unset is not None and empty is not None and off is not None and spaced is not None
+    assert unset.name == plain == empty.name
+    assert off.name != plain
+    assert spaced.name == off.name
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["not json", '["none"]', '"none"', '{"max_tokens": 50}', '{"model": "other"}', '{"messages": []}',
+     '{"temperature": 1}'],
+)
+def test_extra_body_must_be_an_object_without_the_keys_the_judge_sets(value: str) -> None:
+    # Act / Assert
+    with pytest.raises(ValueError, match=ENV_EXTRA_BODY):
+        _ = judge_from_env({ENV_URL: "http://127.0.0.1:8082/v1", ENV_MODEL: "q", ENV_EXTRA_BODY: value})
 
 
 def test_the_judge_name_changes_with_the_endpoint_and_the_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
