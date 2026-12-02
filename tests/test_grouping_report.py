@@ -99,7 +99,7 @@ def test_cli_prints_header_one_line_per_threshold_and_summary(tmp_path):
     assert rows[-1][1] == "1.000"
     assert len(lines) == 6
     assert "grouped_rival_rate <= 0.01" in lines[-2]
-    assert "10 orders" in lines[-1]  # the file order and 9 seeded shuffles by default
+    assert "10 sampled orders" in lines[-1]  # the file order and 9 seeded shuffles by default
 
 
 def test_cli_default_thresholds_are_seven(tmp_path):
@@ -301,3 +301,42 @@ def test_cli_rejects_a_negative_shuffle_count(tmp_path):
     result = _run([str(path), "--embedder", "hash", "--shuffles", "-1"])
     assert result.returncode == 2
     assert "--shuffles: -1 is below 0" in result.stderr
+
+
+def _row(threshold, grouped):
+    return grouping_report.Row(
+        threshold=threshold, same_rate=1.0, rival_rate=0.0, grouped_rival_rate=grouped, n_same=1, n_rival=1
+    )
+
+
+def test_the_recommendation_skips_a_threshold_that_a_higher_one_undoes():
+    # Arrange: chains depend on order, so the grouped rate need not fall as the threshold rises
+    rows = [_row(0.5, 0.0), _row(0.7, 0.5), _row(0.9, 0.0)]
+
+    # Act
+    text = grouping_report._format(rows, 10)
+
+    # Assert
+    assert "lowest threshold with grouped_rival_rate <= 0.01 here and above: 0.9" in text
+
+
+def test_a_rival_pair_of_texts_that_are_not_embedded_is_not_grouped():
+    # Arrange: the index gives empty texts no group, so their None groups must not count as one
+    pairs = [{"a": "", "b": " ", "same": False}, {"a": "deploy uses tags", "b": "deploy uses tags", "same": True}]
+
+    # Act
+    [row] = grouping_report.report(pairs, HashEmbedder(), [0.0], shuffles=0)
+
+    # Assert
+    assert row.grouped_rival_rate == 0.0
+
+
+def test_the_orders_are_the_file_order_then_seeded_shuffles():
+    # Act
+    first = grouping_report._orders(["a", "b", "c", "d"], 3, seed=5)
+    again = grouping_report._orders(["a", "b", "c", "d"], 3, seed=5)
+
+    # Assert
+    assert len(first) == 4
+    assert first[0] == ["a", "b", "c", "d"]
+    assert first == again

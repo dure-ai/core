@@ -11,10 +11,12 @@ For each threshold t the report prints three rates:
   share a group through a third one even when their own cosine is below t, and
   whether they do depends on arrival order. The texts go in, all in one cell
   (one scope and owner), in the order they first appear in the file and in
-  --shuffles seeded shuffles of it; the rate is the worst of those orders.
+  --shuffles seeded shuffles of it; the rate is the worst of those orders. It
+  is a sample of the possible orders, not a bound, and it need not fall as the
+  threshold rises.
 
-The recommended threshold is the lowest one whose grouped_rival_rate is at
-most RIVAL_LIMIT.
+The recommended threshold is the lowest one at which grouped_rival_rate is at
+most RIVAL_LIMIT there and at every higher threshold measured.
 
 Usage:
     python scripts/grouping_report.py PAIRS.jsonl --embedder hash
@@ -100,7 +102,7 @@ def _orders(texts: Sequence[str], shuffles: int, seed: int) -> list[list[str]]:
 def _groups(order: Sequence[str], vectors: dict[str, list[float]], threshold: float) -> dict[str, str | None]:
     """Each text's group after indexing the texts in `order`, all in one cell."""
     db = InMemoryDatabase()
-    ids = {}
+    ids: dict[str, str] = {}
     for n, text in enumerate(order):
         ids[text] = f"t{n}"
         _ = db.events.append(
@@ -203,27 +205,33 @@ def _read_pairs(path: Path) -> list[dict[str, Any]]:
 
 
 def _format(rows: list[Row], orders: int) -> str:
-    """The rows as a tab-separated table, then the lowest threshold whose
-    grouped_rival_rate is at most RIVAL_LIMIT (or a line saying none
-    qualifies), then a note on how grouped_rival_rate was measured."""
+    """The rows as a tab-separated table, then the recommended threshold (see
+    the module docstring) or a line saying none qualifies, then a note on how
+    grouped_rival_rate was measured."""
     lines = ["threshold\tsame_rate\trival_rate\tgrouped_rival_rate\tn_same\tn_rival"]
     for r in rows:
         lines.append(
             f"{r.threshold}\t{r.same_rate:.3f}\t{r.rival_rate:.3f}\t{r.grouped_rival_rate:.3f}\t{r.n_same}\t{r.n_rival}"
         )
-    ok = [r.threshold for r in rows if r.grouped_rival_rate <= RIVAL_LIMIT]
-    if ok:
-        lines.append(f"lowest threshold with grouped_rival_rate <= {RIVAL_LIMIT}: {min(ok)}")
+    # Chains depend on order, so a threshold can pass while a higher one fails; take
+    # only thresholds that every higher one confirms.
+    recommended = None
+    for r in sorted(rows, key=lambda r: r.threshold, reverse=True):
+        if r.grouped_rival_rate > RIVAL_LIMIT:
+            break
+        recommended = r.threshold
+    if recommended is not None:
+        lines.append(f"lowest threshold with grouped_rival_rate <= {RIVAL_LIMIT} here and above: {recommended}")
     else:
         lines.append(f"no threshold qualifies with grouped_rival_rate <= {RIVAL_LIMIT}")
     lines.append(
-        f"note: grouped_rival_rate is the worst of {orders} orders through an index with every text in one cell;"
-        " rival_rate compares each pair directly"
+        f"note: grouped_rival_rate is the worst of {orders} sampled orders through an index with every text in"
+        " one cell; rival_rate compares each pair directly"
     )
     return "\n".join(lines)
 
 
-def _shuffles(text: str) -> int:
+def _non_negative_int(text: str) -> int:
     """argparse type for --shuffles: an integer of 0 or more."""
     try:
         value = int(text)
@@ -245,7 +253,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--query-model")
     parser.add_argument("--thresholds", default=DEFAULT_THRESHOLDS)
     parser.add_argument(
-        "--shuffles", type=_shuffles, default=DEFAULT_SHUFFLES, help="seeded shuffles of the file order to index"
+        "--shuffles",
+        type=_non_negative_int,
+        default=DEFAULT_SHUFFLES,
+        help="seeded shuffles of the file order to index; each adds one index build per threshold",
     )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = parser.parse_args(argv)
