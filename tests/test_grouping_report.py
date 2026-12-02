@@ -300,4 +300,4 @@ def test_cli_rejects_a_negative_shuffle_count(tmp_path):
     path = _write_pairs(tmp_path)
     result = _run([str(path), "--embedder", "hash", "--shuffles", "-1"])
     assert result.returncode == 2
-    assert "--shuffles" in result.stderr
+    assert "--shuffles: -1 is below 0" in result.stderr

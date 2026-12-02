@@ -1,13 +1,20 @@
 """Report how labelled text pairs would group at each cosine threshold.
 
 Input is JSON Lines, one object per line: {"a": str, "b": str, "same": bool}.
-A pair is grouped at threshold t when cosine(a, b) >= t. For each threshold the
-report prints the share of "same" pairs and "rival" pairs that are grouped.
+For each threshold t the report prints three rates:
 
-These are direct matches. The index groups by single link (a record joins the
-group of its closest earlier member), so two records can share a group through a
-third one even when their own cosine is below t. The real rival rate can be
-higher than rival_rate; measuring it is #38.
+- same_rate and rival_rate: the share of "same" and "rival" pairs whose own
+  cosine is at least t.
+- grouped_rival_rate: the share of rival pairs that share a group once every
+  text is put through an in-memory index at t. The index groups by single link
+  (a record joins the group of its closest earlier member), so two records can
+  share a group through a third one even when their own cosine is below t, and
+  whether they do depends on arrival order. The texts go in, all in one cell
+  (one scope and owner), in the order they first appear in the file and in
+  --shuffles seeded shuffles of it; the rate is the worst of those orders.
+
+The recommended threshold is the lowest one whose grouped_rival_rate is at
+most RIVAL_LIMIT.
 
 Usage:
     python scripts/grouping_report.py PAIRS.jsonl --embedder hash
@@ -20,25 +27,34 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from cortex_mem.contract import Event
 from cortex_mem.embed import (
     Embedder,
     EmbeddingError,
+    EmbedKind,
     HashEmbedder,
     UpstageEmbedder,
     cosine,
 )
+from cortex_mem.index import Index
+from cortex_mem.store.memory import InMemoryDatabase
 
 DEFAULT_THRESHOLDS = "0.5,0.6,0.7,0.8,0.85,0.9,0.95"
 RIVAL_LIMIT = 0.01
 KEY_ENV = "UPSTAGE_API_KEY"
+DEFAULT_SHUFFLES = 9  # with the file order, ten arrival orders
+DEFAULT_SEED = 0
+_AT = datetime(2026, 1, 1, tzinfo=UTC)  # the index orders by arrival, not by time
 
 
 @dataclass(frozen=True)
@@ -48,15 +64,83 @@ class Row:
     threshold: float
     same_rate: float
     rival_rate: float
+    grouped_rival_rate: float
     n_same: int
     n_rival: int
 
 
-def report(pairs: Sequence[dict[str, Any]], embedder: Embedder, thresholds: Sequence[float]) -> list[Row]:
-    """Embed every distinct text once, then compute the grouping rates per threshold."""
+class _Precomputed:
+    """An Embedder that answers from vectors the report already has, so the
+    indexes it builds per threshold and order never call the real embedder."""
+
+    model = "precomputed"
+
+    def __init__(self, vectors: dict[str, list[float]]) -> None:
+        self._vectors = vectors
+
+    @property
+    def dim(self) -> int:
+        return len(next(iter(self._vectors.values()), []))
+
+    def embed(self, texts: Sequence[str], kind: EmbedKind) -> list[list[float]]:
+        return [list(self._vectors[text]) for text in texts]
+
+
+def _orders(texts: Sequence[str], shuffles: int, seed: int) -> list[list[str]]:
+    """The file order, then `shuffles` shuffles of it from one seeded generator."""
+    rng = random.Random(seed)
+    orders = [list(texts)]
+    for _ in range(shuffles):
+        order = list(texts)
+        rng.shuffle(order)
+        orders.append(order)
+    return orders
+
+
+def _groups(order: Sequence[str], vectors: dict[str, list[float]], threshold: float) -> dict[str, str | None]:
+    """Each text's group after indexing the texts in `order`, all in one cell."""
+    db = InMemoryDatabase()
+    ids = {}
+    for n, text in enumerate(order):
+        ids[text] = f"t{n}"
+        _ = db.events.append(
+            Event(id=ids[text], kind="record", at=_AT, user="u", team="t", session="s", scope="personal", text=text)
+        )
+    index = Index(db.vectors, _Precomputed(vectors), threshold, transaction=db.transaction)
+    _ = index.rebuild(db.knowledge)
+    index.advance(db.events, len(order))
+    return {text: db.vectors.group_of(ids[text]) for text in order}
+
+
+def _grouped_rival_rate(
+    rivals: Sequence[tuple[str, str]], orders: Sequence[Sequence[str]], vectors: dict[str, list[float]], threshold: float
+) -> float:
+    """The largest share, over the orders, of rival pairs that end up in one group."""
+    if not rivals:
+        return 0.0
+    worst = 0
+    for order in orders:
+        group = _groups(order, vectors, threshold)
+        hit = sum(1 for a, b in rivals if group[a] is not None and group[a] == group[b])
+        worst = max(worst, hit)
+    return worst / len(rivals)
+
+
+def report(
+    pairs: Sequence[dict[str, Any]],
+    embedder: Embedder,
+    thresholds: Sequence[float],
+    shuffles: int = DEFAULT_SHUFFLES,
+    seed: int = DEFAULT_SEED,
+) -> list[Row]:
+    """Embed every distinct text once, then compute the grouping rates per
+    threshold: direct, and through an index in the file order and `shuffles`
+    seeded shuffles (see the module docstring)."""
     texts = list(dict.fromkeys(text for p in pairs for text in (p["a"], p["b"])))
-    vectors = dict(zip(texts, embedder.embed(texts, "passage")))
+    vectors = dict(zip(texts, embedder.embed(texts, "passage"), strict=True))
     sims = [(cosine(vectors[p["a"]], vectors[p["b"]]), bool(p["same"])) for p in pairs]
+    rivals = [(p["a"], p["b"]) for p in pairs if not p["same"]]
+    orders = _orders(texts, shuffles, seed)
     n_same = sum(1 for _, same in sims if same)
     n_rival = len(sims) - n_same
     rows = []
@@ -68,6 +152,7 @@ def report(pairs: Sequence[dict[str, Any]], embedder: Embedder, thresholds: Sequ
                 threshold=t,
                 same_rate=same_hit / n_same if n_same else 0.0,
                 rival_rate=rival_hit / n_rival if n_rival else 0.0,
+                grouped_rival_rate=_grouped_rival_rate(rivals, orders, vectors, t),
                 n_same=n_same,
                 n_rival=n_rival,
             )
@@ -117,23 +202,36 @@ def _read_pairs(path: Path) -> list[dict[str, Any]]:
     return pairs
 
 
-def _format(rows: list[Row]) -> str:
+def _format(rows: list[Row], orders: int) -> str:
     """The rows as a tab-separated table, then the lowest threshold whose
-    rival_rate is at most RIVAL_LIMIT (or a line saying none qualifies), then
-    a note that rival_rate misses groups formed through a chain."""
-    lines = ["threshold\tsame_rate\trival_rate\tn_same\tn_rival"]
+    grouped_rival_rate is at most RIVAL_LIMIT (or a line saying none
+    qualifies), then a note on how grouped_rival_rate was measured."""
+    lines = ["threshold\tsame_rate\trival_rate\tgrouped_rival_rate\tn_same\tn_rival"]
     for r in rows:
-        lines.append(f"{r.threshold}\t{r.same_rate:.3f}\t{r.rival_rate:.3f}\t{r.n_same}\t{r.n_rival}")
-    ok = [r.threshold for r in rows if r.rival_rate <= RIVAL_LIMIT]
+        lines.append(
+            f"{r.threshold}\t{r.same_rate:.3f}\t{r.rival_rate:.3f}\t{r.grouped_rival_rate:.3f}\t{r.n_same}\t{r.n_rival}"
+        )
+    ok = [r.threshold for r in rows if r.grouped_rival_rate <= RIVAL_LIMIT]
     if ok:
-        lines.append(f"lowest threshold with rival_rate <= {RIVAL_LIMIT}: {min(ok)}")
+        lines.append(f"lowest threshold with grouped_rival_rate <= {RIVAL_LIMIT}: {min(ok)}")
     else:
-        lines.append(f"no threshold qualifies with rival_rate <= {RIVAL_LIMIT}")
+        lines.append(f"no threshold qualifies with grouped_rival_rate <= {RIVAL_LIMIT}")
     lines.append(
-        "note: rival_rate compares each pair directly; the index also groups records through a chain"
-        " of similar ones, so it can group more rival pairs than this shows (#38)"
+        f"note: grouped_rival_rate is the worst of {orders} orders through an index with every text in one cell;"
+        " rival_rate compares each pair directly"
     )
     return "\n".join(lines)
+
+
+def _shuffles(text: str) -> int:
+    """argparse type for --shuffles: an integer of 0 or more."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{value} is below 0")
+    return value
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -146,6 +244,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--passage-model")
     parser.add_argument("--query-model")
     parser.add_argument("--thresholds", default=DEFAULT_THRESHOLDS)
+    parser.add_argument(
+        "--shuffles", type=_shuffles, default=DEFAULT_SHUFFLES, help="seeded shuffles of the file order to index"
+    )
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = parser.parse_args(argv)
 
     try:
@@ -182,11 +284,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
 
     try:
-        rows = report(pairs, embedder, thresholds)
+        rows = report(pairs, embedder, thresholds, args.shuffles, args.seed)
     except EmbeddingError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(_format(rows))
+    print(_format(rows, 1 + args.shuffles))
     return 0
 
 
