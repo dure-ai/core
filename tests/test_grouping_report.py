@@ -99,7 +99,7 @@ def test_cli_prints_header_one_line_per_threshold_and_summary(tmp_path):
     assert rows[-1][1] == "1.000"
     assert len(lines) == 6
     assert "grouped_rival_rate <= 0.01" in lines[-2]
-    assert "10 sampled orders" in lines[-1]  # the file order and 9 seeded shuffles by default
+    assert "worst of 10 sampled orders " in lines[-1]  # the file order and 9 seeded shuffles by default
 
 
 def test_cli_default_thresholds_are_seven(tmp_path):
@@ -320,15 +320,23 @@ def test_the_recommendation_skips_a_threshold_that_a_higher_one_undoes():
     assert "lowest threshold with grouped_rival_rate <= 0.01 here and above: 0.9" in text
 
 
-def test_a_rival_pair_of_texts_that_are_not_embedded_is_not_grouped():
-    # Arrange: the index gives empty texts no group, so their None groups must not count as one
-    pairs = [{"a": "", "b": " ", "same": False}, {"a": "deploy uses tags", "b": "deploy uses tags", "same": True}]
+def test_a_text_the_index_does_not_group_is_an_error_not_a_lower_rate():
+    # Arrange: the index skips an empty text, so its group is None; counting that as "not
+    # grouped" would make the rate look safer than it is
+    pairs = [{"a": "", "b": "", "same": False}, {"a": "deploy uses tags", "b": "deploy uses tags", "same": True}]
 
-    # Act
-    [row] = grouping_report.report(pairs, HashEmbedder(), [0.0], shuffles=0)
+    # Act / Assert
+    with pytest.raises(ValueError, match="did not group"):
+        _ = grouping_report.report(pairs, HashEmbedder(), [0.0], shuffles=0)
 
-    # Assert
-    assert row.grouped_rival_rate == 0.0
+
+@pytest.mark.parametrize("text", ["", "   "])
+def test_a_blank_text_in_the_pairs_file_exits_2_naming_its_line(tmp_path, text):
+    path = _write_pairs(tmp_path, [*PAIRS, {"a": text, "b": "deploy uses tags", "same": False}])
+    result = _run([str(path), "--embedder", "hash"])
+    assert result.returncode == 2
+    assert "pairs.jsonl:5" in result.stderr
+    assert "blank" in result.stderr
 
 
 def test_the_orders_are_the_file_order_then_seeded_shuffles():
@@ -340,3 +348,89 @@ def test_the_orders_are_the_file_order_then_seeded_shuffles():
     assert len(first) == 4
     assert first[0] == ["a", "b", "c", "d"]
     assert first == again
+
+
+def test_another_seed_gives_other_shuffles():
+    texts = [f"t{n}" for n in range(10)]
+    assert grouping_report._orders(texts, 3, seed=1) != grouping_report._orders(texts, 3, seed=2)
+
+
+# File order A, C, B: the rival pair comes first, so the file order does not chain.
+UNCHAINED_FIRST = [{"a": CHAIN_A, "b": CHAIN_C, "same": False}, {"a": CHAIN_A, "b": CHAIN_B, "same": True}]
+# File order A, B, C: chains A and C through B.
+CHAINED_FIRST = [{"a": CHAIN_A, "b": CHAIN_B, "same": True}, {"a": CHAIN_A, "b": CHAIN_C, "same": False}]
+
+
+def _one_shuffle_rates(pairs, seeds):
+    return {seed: grouping_report.report(pairs, HashEmbedder(), [0.7], shuffles=1, seed=seed)[0].grouped_rival_rate
+            for seed in seeds}
+
+
+def test_report_shuffles_with_the_seed_it_is_given():
+    # Act: one shuffle on top of a file order that does not chain, so the seed alone decides
+    rates = _one_shuffle_rates(UNCHAINED_FIRST, range(10))
+
+    # Assert: some seeds give a chaining shuffle and some do not
+    assert set(rates.values()) == {0.0, 1.0}
+
+
+def test_the_worst_order_counts_even_when_a_later_order_is_better():
+    # Arrange: a seed whose one shuffle does not chain, while the file order does
+    texts = [CHAIN_A, CHAIN_B, CHAIN_C]
+    vectors = dict(zip(texts, HashEmbedder().embed(texts, "passage"), strict=True))
+    seed = next(
+        s for s in range(50)
+        if (g := grouping_report._groups(grouping_report._orders(texts, 1, s)[1], vectors, 0.7))[CHAIN_A] != g[CHAIN_C]
+    )
+
+    # Act
+    [row] = grouping_report.report(CHAINED_FIRST, HashEmbedder(), [0.7], shuffles=1, seed=seed)
+
+    # Assert
+    assert row.grouped_rival_rate == 1.0
+
+
+def test_the_grouped_rate_is_a_share_of_the_rival_pairs():
+    # Arrange: one rival pair chained through B, one far apart
+    pairs = [*CHAINED_FIRST, {"a": "payments run on stripe", "b": "the weather is sunny", "same": False}]
+
+    # Act
+    [row] = grouping_report.report(pairs, HashEmbedder(), [0.7], shuffles=0)
+
+    # Assert
+    assert row.grouped_rival_rate == 0.5
+
+
+def test_cli_passes_shuffles_and_seed_to_the_report(tmp_path):
+    # Arrange: seeds whose one shuffle of the unchained file order does and does not chain
+    rates = _one_shuffle_rates(UNCHAINED_FIRST, range(10))
+    chain = next(s for s, r in rates.items() if r == 1.0)
+    none = next(s for s, r in rates.items() if r == 0.0)
+    path = _write_pairs(tmp_path, UNCHAINED_FIRST)
+
+    def grouped(*args):
+        result = _run([str(path), "--embedder", "hash", "--thresholds", "0.7", *args])
+        assert result.returncode == 0, result.stderr
+        lines = result.stdout.strip().splitlines()
+        return lines[1].split("\t")[3], lines[-1]
+
+    # Act / Assert
+    assert grouped("--shuffles", "0") == ("0.000", grouped("--shuffles", "0")[1])
+    assert "worst of 1 sampled order " in grouped("--shuffles", "0")[1]
+    assert grouped("--shuffles", "1", "--seed", str(chain))[0] == "1.000"
+    assert grouped("--shuffles", "1", "--seed", str(none))[0] == "0.000"
+
+
+@pytest.mark.parametrize(
+    ("rates", "expected"),
+    [
+        ([(0.5, 0.5), (0.7, 0.0), (0.9, 0.0)], "here and above: 0.7"),  # the lowest of the passing top, not the highest
+        ([(0.5, 0.0), (0.7, 0.0), (0.9, 0.0)], "here and above: 0.5"),
+        ([(0.5, 0.0), (0.7, 0.0), (0.9, 0.5)], "no threshold qualifies"),
+        ([(0.5, 0.5), (0.9, 0.0), (0.7, 0.0)], "here and above: 0.7"),  # thresholds out of order
+        ([(0.8, 0.01)], "here and above: 0.8"),  # at the limit still qualifies
+    ],
+)
+def test_the_recommendation_rule(rates, expected):
+    text = grouping_report._format([_row(t, g) for t, g in rates], 10)
+    assert expected in text

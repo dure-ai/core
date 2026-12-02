@@ -117,14 +117,19 @@ def _groups(order: Sequence[str], vectors: dict[str, list[float]], threshold: fl
 def _grouped_rival_rate(
     rivals: Sequence[tuple[str, str]], orders: Sequence[Sequence[str]], vectors: dict[str, list[float]], threshold: float
 ) -> float:
-    """The largest share, over the orders, of rival pairs that end up in one group."""
+    """The largest share, over the orders, of rival pairs that end up in one group.
+
+    Raises ValueError when the index leaves a text without a group (it skips an
+    empty text): counting that text as "not grouped" would lower the rate."""
     if not rivals:
         return 0.0
     worst = 0
     for order in orders:
         group = _groups(order, vectors, threshold)
-        hit = sum(1 for a, b in rivals if group[a] is not None and group[a] == group[b])
-        worst = max(worst, hit)
+        ungrouped = [text for text, g in group.items() if g is None]
+        if ungrouped:
+            raise ValueError(f"the index did not group {ungrouped[0]!r}")
+        worst = max(worst, sum(1 for a, b in rivals if group[a] == group[b]))
     return worst / len(rivals)
 
 
@@ -182,8 +187,8 @@ def _parse_thresholds(text: str) -> list[float]:
 
 
 def _read_pairs(path: Path) -> list[dict[str, Any]]:
-    """The pairs file: one JSON object per non-blank line, with strings `a`
-    and `b` and a boolean `same`. ValueError naming file:line otherwise."""
+    """The pairs file: one JSON object per non-blank line, with non-blank
+    strings `a` and `b` and a boolean `same`. ValueError naming file:line otherwise."""
     pairs = []
     with path.open(encoding="utf-8") as fh:
         for lineno, line in enumerate(fh, start=1):
@@ -198,6 +203,9 @@ def _read_pairs(path: Path) -> list[dict[str, Any]]:
                 raise ValueError(f"{where}: expected a JSON object")  # noqa: TRY004
             if not isinstance(obj.get("a"), str) or not isinstance(obj.get("b"), str):
                 raise ValueError(f"{where}: 'a' and 'b' must be strings")  # noqa: TRY004
+            if not obj["a"].strip() or not obj["b"].strip():
+                # The index does not group a text with no words, so it cannot be measured.
+                raise ValueError(f"{where}: 'a' and 'b' must not be blank")
             if not isinstance(obj.get("same"), bool):
                 raise ValueError(f"{where}: 'same' must be true or false")  # noqa: TRY004
             pairs.append(obj)
@@ -225,8 +233,8 @@ def _format(rows: list[Row], orders: int) -> str:
     else:
         lines.append(f"no threshold qualifies with grouped_rival_rate <= {RIVAL_LIMIT}")
     lines.append(
-        f"note: grouped_rival_rate is the worst of {orders} sampled orders through an index with every text in"
-        " one cell; rival_rate compares each pair directly"
+        f"note: grouped_rival_rate is the worst of {orders} sampled order{'' if orders == 1 else 's'} through an"
+        " index with every text in one cell; rival_rate compares each pair directly"
     )
     return "\n".join(lines)
 
@@ -258,7 +266,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=DEFAULT_SHUFFLES,
         help="seeded shuffles of the file order to index; each adds one index build per threshold",
     )
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="seed of the shuffles")
     args = parser.parse_args(argv)
 
     try:
