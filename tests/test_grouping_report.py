@@ -78,7 +78,9 @@ def test_rates_are_zero_when_no_pairs_of_that_kind():
 
 
 def test_row_is_frozen():
-    row = grouping_report.Row(threshold=0.5, same_rate=1.0, rival_rate=0.0, n_same=1, n_rival=0)
+    row = grouping_report.Row(
+        threshold=0.5, same_rate=1.0, rival_rate=0.0, grouped_rival_rate=0.0, n_same=1, n_rival=0
+    )
     with pytest.raises(FrozenInstanceError):
         row.threshold = 0.9
 
@@ -88,14 +90,16 @@ def test_cli_prints_header_one_line_per_threshold_and_summary(tmp_path):
     result = _run([str(path), "--embedder", "hash", "--thresholds", "0.5,0.9,1.0"])
     assert result.returncode == 0, result.stderr
     lines = result.stdout.strip().splitlines()
-    assert lines[0].split("\t") == ["threshold", "same_rate", "rival_rate", "n_same", "n_rival"]
+    assert lines[0].split("\t") == [
+        "threshold", "same_rate", "rival_rate", "grouped_rival_rate", "n_same", "n_rival"
+    ]
     rows = [line.split("\t") for line in lines[1:4]]
     assert [r[0] for r in rows] == ["0.5", "0.9", "1.0"]
-    assert all(len(r) == 5 for r in rows)
+    assert all(len(r) == 6 for r in rows)
     assert rows[-1][1] == "1.000"
     assert len(lines) == 6
-    assert "0.01" in lines[-2]
-    assert "chain" in lines[-1]  # rival_rate counts direct matches only (#38)
+    assert "grouped_rival_rate <= 0.01" in lines[-2]
+    assert "10 orders" in lines[-1]  # the file order and 9 seeded shuffles by default
 
 
 def test_cli_default_thresholds_are_seven(tmp_path):
@@ -230,3 +234,70 @@ def test_a_key_that_cannot_be_sent_exits_2_without_printing_it(tmp_path, monkeyp
     assert sent == []
     for part in ("sk-secret", "sk-비밀"):
         assert part not in out.out + out.err
+
+
+# The chain from #38: A-B 0.867, B-C 0.830, A-C 0.570 with the hash embedder.
+CHAIN_A = "the staging api listens on port 8080"
+CHAIN_B = "the staging api listens on port 8080 behind the proxy on port 9090"
+CHAIN_C = "behind the proxy the api is on port 9090"
+
+
+def test_a_rival_pair_grouped_through_a_chain_counts_in_the_grouped_rate():
+    # Arrange: texts first appear in the order A, B, C, which chains A and C through B
+    pairs = [{"a": CHAIN_A, "b": CHAIN_B, "same": True}, {"a": CHAIN_A, "b": CHAIN_C, "same": False}]
+
+    # Act
+    [row] = grouping_report.report(pairs, HashEmbedder(), [0.7], shuffles=0)
+
+    # Assert
+    assert row.rival_rate == 0.0
+    assert row.grouped_rival_rate == 1.0
+
+
+def test_an_order_without_the_chain_groups_no_rival_pair():
+    # Arrange: A, C, B: C finds no earlier member at 0.7, and B joins A's group alone
+    pairs = [{"a": CHAIN_A, "b": CHAIN_C, "same": False}, {"a": CHAIN_A, "b": CHAIN_B, "same": True}]
+
+    # Act
+    [row] = grouping_report.report(pairs, HashEmbedder(), [0.7], shuffles=0)
+
+    # Assert
+    assert row.grouped_rival_rate == 0.0
+
+
+def test_the_grouped_rate_is_the_worst_over_the_seeded_shuffles():
+    # Arrange: the file order does not chain, some shuffle of three texts does
+    pairs = [{"a": CHAIN_A, "b": CHAIN_C, "same": False}, {"a": CHAIN_A, "b": CHAIN_B, "same": True}]
+
+    # Act
+    [row] = grouping_report.report(pairs, HashEmbedder(), [0.7], shuffles=20, seed=0)
+
+    # Assert
+    assert row.grouped_rival_rate == 1.0
+
+
+def test_each_text_is_embedded_once_whatever_the_thresholds_and_orders():
+    # Arrange
+    class CountingEmbedder(HashEmbedder):
+        def __init__(self):
+            super().__init__()
+            self.texts = []
+
+        def embed(self, texts, kind):
+            self.texts.extend(texts)
+            return super().embed(texts, kind)
+
+    embedder = CountingEmbedder()
+
+    # Act
+    _ = grouping_report.report(PAIRS, embedder, [0.5, 0.7, 0.9], shuffles=3)
+
+    # Assert
+    assert sorted(embedder.texts) == sorted({t for p in PAIRS for t in (p["a"], p["b"])})
+
+
+def test_cli_rejects_a_negative_shuffle_count(tmp_path):
+    path = _write_pairs(tmp_path)
+    result = _run([str(path), "--embedder", "hash", "--shuffles", "-1"])
+    assert result.returncode == 2
+    assert "--shuffles" in result.stderr
