@@ -52,6 +52,7 @@ from cortex_mem.embed import (
     HashEmbedder,
     UpstageEmbedder,
     cosine,
+    float32,
 )
 from cortex_mem.index import Index
 from cortex_mem.store.memory import InMemoryDatabase
@@ -154,7 +155,9 @@ def report(
     threshold: direct, and through an index in the file order and `shuffles`
     seeded shuffles (see the module docstring)."""
     texts = list(dict.fromkeys(text for p in pairs for text in (p["a"], p["b"])))
-    vectors = dict(zip(texts, embedder.embed(texts, "passage"), strict=True))
+    # The index keeps and scores float32 vectors, so the direct rates use them too: at a
+    # cosine right at the threshold, float64 and float32 can fall on different sides.
+    vectors = {text: float32(v) for text, v in zip(texts, embedder.embed(texts, "passage"), strict=True)}
     sims = [(cosine(vectors[p["a"]], vectors[p["b"]]), bool(p["same"])) for p in pairs]
     sames = [(p["a"], p["b"]) for p in pairs if p["same"]]
     rivals = [(p["a"], p["b"]) for p in pairs if not p["same"]]
@@ -217,7 +220,7 @@ def _read_pairs(path: Path) -> list[dict[str, Any]]:
             if not isinstance(obj.get("a"), str) or not isinstance(obj.get("b"), str):
                 raise ValueError(f"{where}: 'a' and 'b' must be strings")  # noqa: TRY004
             if not obj["a"].strip() or not obj["b"].strip():
-                # The index does not group a text with no words, so it cannot be measured.
+                # A blank text has nothing to measure, and the index does not embed an empty one.
                 raise ValueError(f"{where}: 'a' and 'b' must not be blank")
             if not isinstance(obj.get("same"), bool):
                 raise ValueError(f"{where}: 'same' must be true or false")  # noqa: TRY004
