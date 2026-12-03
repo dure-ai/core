@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import random
 import subprocess
 import sys
 from dataclasses import FrozenInstanceError
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from cortex_mem.embed import HashEmbedder
+from cortex_mem.embed import HashEmbedder, cosine, float32
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "grouping_report.py"
@@ -501,3 +502,35 @@ def test_the_grouped_same_rate_is_a_share_of_the_same_pairs():
 
     # Assert
     assert row.grouped_same_rate == 0.5
+
+
+class _FixedEmbedder:
+    """Answers with the vectors it was given, in full float64."""
+
+    model = "fixed"
+
+    def __init__(self, vectors):
+        self._vectors = vectors
+        self.dim = len(next(iter(vectors.values())))
+
+    def embed(self, texts, kind):
+        return [self._vectors[text] for text in texts]
+
+
+def test_the_direct_rate_scores_the_float32_vectors_the_index_keeps():
+    # Arrange: a pair whose float64 cosine is exactly the threshold but whose float32 cosine,
+    # which the index compares, falls just below it
+    rng = random.Random(0)
+    while True:
+        a, b = ([rng.uniform(-1, 1) for _ in range(4)] for _ in range(2))
+        t = cosine(a, b)
+        if 0 < t < 1 and cosine(float32(a), float32(b)) < t:
+            break
+    embedder = _FixedEmbedder({"x": a, "y": b})
+
+    # Act: with two texts every order puts the pair first
+    [row] = grouping_report.report([{"a": "x", "b": "y", "same": False}], embedder, [t], shuffles=0)
+
+    # Assert: the direct rate agrees with what the index does
+    assert row.grouped_rival_rate == 0.0
+    assert row.rival_rate == 0.0
