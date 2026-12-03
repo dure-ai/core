@@ -1,22 +1,27 @@
 """Report how labelled text pairs would group at each cosine threshold.
 
 Input is JSON Lines, one object per line: {"a": str, "b": str, "same": bool}.
-For each threshold t the report prints three rates:
+For each threshold t the report prints four rates:
 
 - same_rate and rival_rate: the share of "same" and "rival" pairs whose own
   cosine is at least t.
-- grouped_rival_rate: the share of rival pairs that share a group once every
-  text is put through an in-memory index at t. The index groups by single link
-  (a record joins the group of its closest earlier member), so two records can
-  share a group through a third one even when their own cosine is below t, and
-  whether they do depends on arrival order. The texts go in, all in one cell
+- grouped_same_rate and grouped_rival_rate: the share of those pairs that
+  share a group once every text is put through an in-memory index at t. The
+  index groups by single link (a record joins the group of its closest earlier
+  member), so two records can share a group through a third one even when
+  their own cosine is below t, or be split when a third one is closer, and
+  which happens depends on arrival order. The texts go in, all in one cell
   (one scope and owner), in the order they first appear in the file and in
-  --shuffles seeded shuffles of it; the rate is the worst of those orders. It
-  is a sample of the possible orders, not a bound, and it need not fall as the
-  threshold rises.
+  --shuffles seeded shuffles of it; each rate is the worst of those orders,
+  the lowest for same pairs and the highest for rival pairs. They are a sample
+  of the possible orders, not a bound, and they need not move steadily with
+  the threshold.
 
-The recommended threshold is the lowest one at which grouped_rival_rate is at
-most RIVAL_LIMIT there and at every higher threshold measured.
+The recommended threshold is the lowest one at which rival_rate and
+grouped_rival_rate are both at most RIVAL_LIMIT there and at every higher
+threshold measured. rival_rate counts too because a rival pair whose own
+cosine reaches t shares a group in any order where its two texts come first,
+whether or not that order was sampled.
 
 Usage:
     python scripts/grouping_report.py PAIRS.jsonl --embedder hash
@@ -65,6 +70,7 @@ class Row:
 
     threshold: float
     same_rate: float
+    grouped_same_rate: float
     rival_rate: float
     grouped_rival_rate: float
     n_same: int
@@ -114,23 +120,27 @@ def _groups(order: Sequence[str], vectors: dict[str, list[float]], threshold: fl
     return {text: db.vectors.group_of(ids[text]) for text in order}
 
 
-def _grouped_rival_rate(
-    rivals: Sequence[tuple[str, str]], orders: Sequence[Sequence[str]], vectors: dict[str, list[float]], threshold: float
-) -> float:
-    """The largest share, over the orders, of rival pairs that end up in one group.
+def _grouped_rates(
+    sames: Sequence[tuple[str, str]],
+    rivals: Sequence[tuple[str, str]],
+    orders: Sequence[Sequence[str]],
+    vectors: dict[str, list[float]],
+    threshold: float,
+) -> tuple[float, float]:
+    """Over the orders, the smallest share of same pairs and the largest share
+    of rival pairs that end up in one group; 0.0 for a kind with no pairs.
 
     Raises ValueError when the index leaves a text without a group (it skips an
-    empty text): counting that text as "not grouped" would lower the rate."""
-    if not rivals:
-        return 0.0
-    worst = 0
+    empty text): counting that text as "not grouped" would lower the rival rate."""
+    fewest_same, most_rival = len(sames), 0
     for order in orders:
         group = _groups(order, vectors, threshold)
         ungrouped = [text for text, g in group.items() if g is None]
         if ungrouped:
             raise ValueError(f"the index did not group {ungrouped[0]!r}")
-        worst = max(worst, sum(1 for a, b in rivals if group[a] == group[b]))
-    return worst / len(rivals)
+        fewest_same = min(fewest_same, sum(1 for a, b in sames if group[a] == group[b]))
+        most_rival = max(most_rival, sum(1 for a, b in rivals if group[a] == group[b]))
+    return (fewest_same / len(sames) if sames else 0.0, most_rival / len(rivals) if rivals else 0.0)
 
 
 def report(
@@ -146,6 +156,7 @@ def report(
     texts = list(dict.fromkeys(text for p in pairs for text in (p["a"], p["b"])))
     vectors = dict(zip(texts, embedder.embed(texts, "passage"), strict=True))
     sims = [(cosine(vectors[p["a"]], vectors[p["b"]]), bool(p["same"])) for p in pairs]
+    sames = [(p["a"], p["b"]) for p in pairs if p["same"]]
     rivals = [(p["a"], p["b"]) for p in pairs if not p["same"]]
     orders = _orders(texts, shuffles, seed)
     n_same = sum(1 for _, same in sims if same)
@@ -154,12 +165,14 @@ def report(
     for t in thresholds:
         same_hit = sum(1 for sim, same in sims if same and sim >= t)
         rival_hit = sum(1 for sim, same in sims if not same and sim >= t)
+        grouped_same, grouped_rival = _grouped_rates(sames, rivals, orders, vectors, t)
         rows.append(
             Row(
                 threshold=t,
                 same_rate=same_hit / n_same if n_same else 0.0,
+                grouped_same_rate=grouped_same,
                 rival_rate=rival_hit / n_rival if n_rival else 0.0,
-                grouped_rival_rate=_grouped_rival_rate(rivals, orders, vectors, t),
+                grouped_rival_rate=grouped_rival,
                 n_same=n_same,
                 n_rival=n_rival,
             )
@@ -215,26 +228,26 @@ def _read_pairs(path: Path) -> list[dict[str, Any]]:
 def _format(rows: list[Row], orders: int) -> str:
     """The rows as a tab-separated table, then the recommended threshold (see
     the module docstring) or a line saying none qualifies, then a note on how
-    grouped_rival_rate was measured."""
-    lines = ["threshold\tsame_rate\trival_rate\tgrouped_rival_rate\tn_same\tn_rival"]
+    the grouped rates were measured."""
+    lines = ["threshold\tsame_rate\tgrouped_same_rate\trival_rate\tgrouped_rival_rate\tn_same\tn_rival"]
     for r in rows:
-        lines.append(
-            f"{r.threshold}\t{r.same_rate:.3f}\t{r.rival_rate:.3f}\t{r.grouped_rival_rate:.3f}\t{r.n_same}\t{r.n_rival}"
-        )
+        rates = (r.same_rate, r.grouped_same_rate, r.rival_rate, r.grouped_rival_rate)
+        lines.append("\t".join([str(r.threshold), *(f"{rate:.3f}" for rate in rates), str(r.n_same), str(r.n_rival)]))
     # Chains depend on order, so a threshold can pass while a higher one fails; take
     # only thresholds that every higher one confirms.
     recommended = None
     for r in sorted(rows, key=lambda r: r.threshold, reverse=True):
-        if r.grouped_rival_rate > RIVAL_LIMIT:
+        if max(r.rival_rate, r.grouped_rival_rate) > RIVAL_LIMIT:
             break
         recommended = r.threshold
+    rule = f"rival_rate and grouped_rival_rate <= {RIVAL_LIMIT}"
     if recommended is not None:
-        lines.append(f"lowest threshold with grouped_rival_rate <= {RIVAL_LIMIT} here and above: {recommended}")
+        lines.append(f"lowest threshold with {rule} here and above: {recommended}")
     else:
-        lines.append(f"no threshold qualifies with grouped_rival_rate <= {RIVAL_LIMIT}")
+        lines.append(f"no threshold qualifies with {rule}")
     lines.append(
-        f"note: grouped_rival_rate is the worst of {orders} sampled order{'' if orders == 1 else 's'} through an"
-        " index with every text in one cell; rival_rate compares each pair directly"
+        f"note: the grouped rates are the worst over {orders} sampled order{'' if orders == 1 else 's'} through an"
+        " index with every text in one cell; same_rate and rival_rate compare each pair directly"
     )
     return "\n".join(lines)
 

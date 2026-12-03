@@ -329,7 +329,7 @@ def test_the_recommendation_skips_a_threshold_that_a_higher_one_undoes():
     text = grouping_report._format(rows, 10)
 
     # Assert
-    assert "lowest threshold with grouped_rival_rate <= 0.01 here and above: 0.9" in text
+    assert "lowest threshold with rival_rate and grouped_rival_rate <= 0.01 here and above: 0.9" in text
 
 
 def test_a_text_the_index_does_not_group_is_an_error_not_a_lower_rate():
