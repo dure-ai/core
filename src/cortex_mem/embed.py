@@ -177,7 +177,7 @@ class UpstageEmbedder:
 
     def __init__(
         self,
-        api_key: str,
+        api_key: str | None,
         passage_model: str,
         query_model: str,
         base_url: str = "https://api.upstage.ai/v1",
@@ -187,13 +187,14 @@ class UpstageEmbedder:
         """passage_model embeds stored texts and query_model search queries;
         `model`, the name the index version records, is the passage model.
         Texts go `batch` per request (at least 1), each request waiting at most
-        `timeout` seconds. Raises ValueError, without quoting the key, for an
-        api_key that is empty, has surrounding whitespace, or holds a character
-        outside printable ASCII."""
+        `timeout` seconds. An api_key of None sends no Authorization header,
+        for a local OpenAI-compatible server that takes no key. Raises
+        ValueError, without quoting the key, for an api_key that is empty, has
+        surrounding whitespace, or holds a character outside printable ASCII."""
         # The key goes into a header: a control or non-ASCII character would make
         # http.client raise an error that quotes the header, key included.
         # The message never quotes the key.
-        if not api_key or api_key != api_key.strip() or not all(" " <= c <= "~" for c in api_key):
+        if api_key is not None and (not api_key or api_key != api_key.strip() or not all(" " <= c <= "~" for c in api_key)):
             raise ValueError("the API key must be non-empty printable ASCII, without control characters")
         self._api_key = api_key
         self.passage_model = passage_model
@@ -244,6 +245,12 @@ class UpstageEmbedder:
             return False
         return True
 
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self._api_key is not None:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
     def _post(self, model: str, chunk: list[str]) -> list[list[float]]:
         """One POST /embeddings for the chunk; its vectors in input order, by the
         response's `index` field. Learns `dim` from the first non-empty response.
@@ -261,7 +268,7 @@ class UpstageEmbedder:
                 f"{self.base_url}/embeddings",
                 data=body,
                 method="POST",
-                headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
+                headers=self._headers(),
             )
             with self._opener.open(request, timeout=self.timeout) as resp:  # pyright: ignore[reportAny]
                 raw = resp.read()
