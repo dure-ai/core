@@ -208,11 +208,11 @@ def _offline_upstage(monkeypatch):
 
     sent = []
 
-    def urlopen(request, timeout=None):
+    def open_(opener, request, data=None, timeout=None):
         sent.append(request.get_header("Authorization"))
         raise urllib.error.URLError("offline")
 
-    monkeypatch.setattr(embed.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(embed.urllib.request.OpenerDirector, "open", open_)
     return sent
 
 

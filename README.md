@@ -202,7 +202,7 @@ core는 `record` 이벤트와 지식 항목을 임베딩해 저장하고, 같은
 | `CORTEX_EMBEDDER` | `none` | `none` \| `hash` \| `upstage` |
 | `CORTEX_EMBED_PASSAGE_MODEL` | 없음 | Upstage 기록·지식용 모델. `upstage`일 때 필수 |
 | `CORTEX_EMBED_QUERY_MODEL` | 없음 | Upstage 질의용 모델. `upstage`일 때 필수 |
-| `UPSTAGE_API_KEY` | 없음 | `upstage`일 때 필수. 출력하지 않는다 |
+| `UPSTAGE_API_KEY` | 없음 | `upstage`일 때 필수. 출력하지 않는다. 임베딩 서버의 리다이렉트는 따라가지 않는다(키가 다른 호스트로 가지 않게) |
 | `CORTEX_GROUP_THRESHOLD` | `0.9` | 이 코사인 유사도 이상이면 같은 묶음 |
 
 `HashEmbedder`(`hash`)는 단어를 해시로 세는 어휘 기반 특징 해싱이라 의미를 이해하지 못한다. 같은 단어를 쓰면 가깝고, 뜻이 같아도 단어가 다르면 멀다. 테스트와 오프라인 확인용이다.
