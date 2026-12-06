@@ -621,10 +621,12 @@ def test_openai_rates_match_the_vectors_the_server_returns(tmp_path, embeddings_
     assert remote == capsys.readouterr().out
 
 
+@pytest.mark.parametrize("value", ["sk-local", "sk-local\r"])
 def test_openai_sends_the_key_when_one_is_set_and_never_prints_it(
-    tmp_path, embeddings_server, monkeypatch, capsys
+    tmp_path, embeddings_server, monkeypatch, capsys, value
 ):
-    monkeypatch.setenv("EMBEDDING_API_KEY", "sk-local-secret")
+    # A trailing carriage return is trimmed, as for UPSTAGE_API_KEY
+    monkeypatch.setenv("EMBEDDING_API_KEY", value)
     embeddings_server.status = 500
 
     rc = grouping_report.main(_openai_args(tmp_path, embeddings_server))
@@ -632,9 +634,10 @@ def test_openai_sends_the_key_when_one_is_set_and_never_prints_it(
     out = capsys.readouterr()
     assert rc == 1
     headers = {k.lower(): v for k, v in embeddings_server.requests[0]["headers"].items()}
-    assert headers["authorization"] == "Bearer sk-local-secret"
+    assert headers["authorization"] == "Bearer sk-local"
     assert "HTTP 500" in out.err
-    assert "sk-local-secret" not in out.out + out.err
+    # The trimmed key, so a printed key fails the test in both cases
+    assert "sk-local" not in out.out + out.err
 
 
 @pytest.mark.parametrize("value", [None, "", "  "])
