@@ -32,6 +32,19 @@ person. None of it depends on what an agent chose to report.
         record the reviewer vouches for, and the old item is rejected.
         CORTEX_USER is the reviewer. (approve is accepted for keep.)
 
+    cortex-mem token issue --user <user> --kind agent|human|ci [--scope S ...] [--expires-days N]
+    cortex-mem token list [--user <user>]
+    cortex-mem token revoke <token id>
+        Tokens for the HTTP server (cortex-mem-server --http), kept in the
+        PostgreSQL store at CORTEX_DB_URL. issue prints the token once; only
+        its hash is stored. Whoever can write that database is an admin here.
+
+    cortex-mem retract <knowledge id> --reason WHY
+        A person retracts their team's (or their own) knowledge through the
+        HTTP server at CORTEX_SERVER_URL, with the person's token in
+        CORTEX_TOKEN. Recorded as that person's judgement; the engine
+        decides what to demote.
+
 Configuration is the server's (CORTEX_TEAM, CORTEX_USER, CORTEX_DB_URL or
 CORTEX_DB_PATH, CORTEX_EMBEDDER, CORTEX_ENGINE, CORTEX_REPO, ...), and the
 service is built the same way as the server's. Prints one JSON object.
@@ -41,6 +54,7 @@ this command out of what agents are allowed to run.
 """
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -48,13 +62,16 @@ import shlex
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
 from cortex_mem.contract import Outcome
 
+from .auth import ALLOWED, PostgresTokenStore, TokenRecord, TokenStore, issue, kind_of
 from .server import RECALLED_TRAILER, TRAILER, Service, service_from_env
 
 _HOOK_MARK = "# installed by cortex-mem install-hook"
@@ -185,6 +202,57 @@ def review(service: Service, ref: str, verdict: str, text: str = "", commit: str
     return service.report_outcome(outcome, [ref], text, signal="human")
 
 
+def _token_json(record: TokenRecord) -> dict[str, Any]:
+    def iso(value: datetime | None) -> str | None:
+        return None if value is None else value.isoformat()
+
+    return {
+        "id": record.id, "user": record.user, "kind": record.kind, "scopes": list(record.scopes),
+        "created_by": record.created_by, "created_at": iso(record.created_at), "expires_at": iso(record.expires_at),
+        "last_used_at": iso(record.last_used_at), "revoked_at": iso(record.revoked_at),
+        "revoked_by": record.revoked_by, "note": record.note,
+    }
+
+
+def _operator() -> str:
+    return os.environ.get("CORTEX_USER", "").strip() or getpass.getuser()
+
+
+def token_command(store: TokenStore, args: argparse.Namespace, now: datetime) -> dict[str, Any]:
+    if args.token_command == "issue":
+        try:
+            raw, record = issue(
+                store, args.user, kind_of(args.kind), _operator(), now,
+                scopes=args.scope or None, expires_days=args.expires_days, note=args.note,
+            )
+        except ValueError as exc:
+            raise SystemExit(f"cortex-mem: {exc}") from None
+        return {"token": raw, **_token_json(record), "shown_once": True}
+    if args.token_command == "list":
+        return {"tokens": [_token_json(r) for r in store.list(args.user)]}
+    if not store.revoke(args.id, _operator(), now):
+        raise SystemExit(f"cortex-mem: no token {args.id!r} that is not revoked already")
+    return {"revoked": args.id}
+
+
+def retract(server_url: str, token: str, id: str, reason: str) -> dict[str, Any]:
+    request = urllib.request.Request(
+        server_url.rstrip("/") + "/v1/retract",
+        data=json.dumps({"id": id, "reason": reason}).encode(),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.load(exc).get("error_description", "")
+        except ValueError:
+            detail = ""
+        raise SystemExit(f"cortex-mem: retract failed ({exc.code}): {detail}") from None
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="cortex-mem", description=(__doc__ or "").splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -202,9 +270,39 @@ def main(argv: Sequence[str] | None = None) -> None:
     rv.add_argument("verdict", choices=["keep", "approve", "reject", "replace"])
     rv.add_argument("--text", default="")
     rv.add_argument("--commit")
+    tk = sub.add_parser("token", help="issue, list or revoke HTTP server tokens")
+    tks = tk.add_subparsers(dest="token_command", required=True)
+    ti = tks.add_parser("issue", help="issue a token; it is printed once")
+    ti.add_argument("--user", required=True)
+    ti.add_argument("--kind", required=True, choices=sorted(ALLOWED))
+    ti.add_argument("--scope", action="append", help="repeat for each scope (default: the kind's defaults)")
+    ti.add_argument("--expires-days", type=int)
+    ti.add_argument("--note", default="")
+    tl = tks.add_parser("list", help="list tokens, without their values")
+    tl.add_argument("--user")
+    tv = tks.add_parser("revoke", help="revoke a token by id")
+    tv.add_argument("id")
+    rt = sub.add_parser("retract", help="retract knowledge through the HTTP server, as a person")
+    rt.add_argument("id")
+    rt.add_argument("--reason", required=True)
     args = parser.parse_args(argv)
     if args.command == "install-hook":
         result: dict[str, Any] = install_hook()
+    elif args.command == "token":
+        url = os.environ.get("CORTEX_DB_URL", "").strip()
+        if not url:
+            raise SystemExit("cortex-mem: tokens are kept in PostgreSQL; set CORTEX_DB_URL")
+        store = PostgresTokenStore(url)
+        try:
+            result = token_command(store, args, datetime.now(UTC))
+        finally:
+            store.close()
+    elif args.command == "retract":
+        server_url = os.environ.get("CORTEX_SERVER_URL", "").strip()
+        token = os.environ.get("CORTEX_TOKEN", "").strip()
+        if not server_url or not token:
+            raise SystemExit("cortex-mem: retract needs CORTEX_SERVER_URL and CORTEX_TOKEN (a person's token)")
+        result = retract(server_url, token, args.id, args.reason)
     else:
         service = service_from_env()
         if args.command == "confirm-commits":
