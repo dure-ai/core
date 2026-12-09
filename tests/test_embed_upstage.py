@@ -354,3 +354,16 @@ def test_a_redirect_for_one_text_is_an_outage_not_a_refused_text(fake):
 
     assert not isinstance(info.value, EmbeddingRejected)
     assert seen == []
+
+
+def test_no_key_sends_no_authorization_header(fake):
+    UpstageEmbedder(None, "p-model", "q-model", base_url=fake.base_url).embed(["a"], "passage")
+    (r,) = fake.requests
+    headers = {k.lower() for k in r["headers"]}
+    assert "authorization" not in headers
+    assert r["json"] == {"model": "p-model", "input": ["a"]}
+
+
+def test_an_empty_key_is_still_rejected_rather_than_read_as_no_key():
+    with pytest.raises(ValueError):
+        UpstageEmbedder("", "p-model", "q-model")

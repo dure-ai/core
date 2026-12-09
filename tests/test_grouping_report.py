@@ -4,7 +4,9 @@ import os
 import random
 import subprocess
 import sys
+import threading
 from dataclasses import FrozenInstanceError
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -34,7 +36,7 @@ PAIRS = [
 
 
 def _env_without_key():
-    env = {k: v for k, v in os.environ.items() if k != "UPSTAGE_API_KEY"}
+    env = {k: v for k, v in os.environ.items() if k not in ("UPSTAGE_API_KEY", "EMBEDDING_API_KEY")}
     return env
 
 
@@ -534,3 +536,188 @@ def test_the_direct_rate_scores_the_float32_vectors_the_index_keeps():
     # Assert: the direct rate agrees with what the index does
     assert row.grouped_rival_rate == 0.0
     assert row.rival_rate == 0.0
+
+
+@pytest.fixture
+def embeddings_server():
+    """A local OpenAI-compatible /v1/embeddings server that records each request.
+    Set `status` to answer with an error instead of vectors."""
+
+    class State:
+        def __init__(self):
+            self.requests = []
+            self.status = 200
+            self.base_url = ""
+
+    state = State()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            req = json.loads(raw)
+            state.requests.append({"path": self.path, "headers": dict(self.headers), "json": req})
+            vectors = HashEmbedder().embed(req["input"], "passage")
+            body = {"data": [{"index": i, "embedding": v} for i, v in enumerate(vectors)]}
+            payload = json.dumps(body).encode() if state.status == 200 else b"{}"
+            self.send_response(state.status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    state.base_url = f"http://127.0.0.1:{server.server_address[1]}/v1"
+    yield state
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def _openai_args(tmp_path, server, *extra):
+    return [
+        str(_write_pairs(tmp_path)),
+        "--embedder", "openai",
+        "--base-url", server.base_url,
+        "--model", "Qwen/Qwen3-Embedding-0.6B",
+        "--shuffles", "0",
+        *extra,
+    ]
+
+
+def test_openai_sends_the_stored_texts_unprefixed_to_the_embeddings_endpoint(
+    tmp_path, embeddings_server, monkeypatch, capsys
+):
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+
+    rc = grouping_report.main(_openai_args(tmp_path, embeddings_server))
+
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    texts = list(dict.fromkeys(t for p in PAIRS for t in (p["a"], p["b"])))
+    [request] = embeddings_server.requests
+    assert request["path"] == "/v1/embeddings"
+    assert request["json"] == {"model": "Qwen/Qwen3-Embedding-0.6B", "input": texts}
+    assert "threshold" in out.out
+
+
+def test_openai_rates_match_the_vectors_the_server_returns(tmp_path, embeddings_server, monkeypatch, capsys):
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    thresholds = "0.5,0.9"
+
+    rc = grouping_report.main(_openai_args(tmp_path, embeddings_server, "--thresholds", thresholds))
+
+    # The fake server answers with hash vectors, so the table is the hash embedder's
+    remote = capsys.readouterr().out
+    assert rc == 0
+    grouping_report.main(
+        [str(_write_pairs(tmp_path)), "--embedder", "hash", "--shuffles", "0", "--thresholds", thresholds]
+    )
+    assert remote == capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", ["sk-local", "sk-local\r"])
+def test_openai_sends_the_key_when_one_is_set_and_never_prints_it(
+    tmp_path, embeddings_server, monkeypatch, capsys, value
+):
+    # A trailing carriage return is trimmed, as for UPSTAGE_API_KEY
+    monkeypatch.setenv("EMBEDDING_API_KEY", value)
+    embeddings_server.status = 500
+
+    rc = grouping_report.main(_openai_args(tmp_path, embeddings_server))
+
+    out = capsys.readouterr()
+    assert rc == 1
+    headers = {k.lower(): v for k, v in embeddings_server.requests[0]["headers"].items()}
+    assert headers["authorization"] == "Bearer sk-local"
+    assert "HTTP 500" in out.err
+    # The trimmed key, so a printed key fails the test in both cases
+    assert "sk-local" not in out.out + out.err
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_openai_without_a_key_sends_no_authorization_header(tmp_path, embeddings_server, monkeypatch, value):
+    # A key set for another embedder is not borrowed either
+    monkeypatch.setenv("UPSTAGE_API_KEY", "sk-upstage-secret")
+    if value is None:
+        monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDING_API_KEY", value)
+
+    assert grouping_report.main(_openai_args(tmp_path, embeddings_server)) == 0
+
+    headers = {k.lower() for k in embeddings_server.requests[0]["headers"]}
+    assert "authorization" not in headers
+
+
+def test_openai_server_failure_exits_1(tmp_path, embeddings_server, monkeypatch, capsys):
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    embeddings_server.status = 503
+
+    rc = grouping_report.main(_openai_args(tmp_path, embeddings_server))
+
+    assert rc == 1
+    assert "error:" in capsys.readouterr().err
+
+
+def test_openai_unreachable_server_exits_1(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    with ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as closed:
+        port = closed.server_address[1]
+    args = [str(_write_pairs(tmp_path)), "--embedder", "openai", "--base-url", f"http://127.0.0.1:{port}/v1"]
+
+    rc = grouping_report.main([*args, "--model", "m", "--shuffles", "0"])
+
+    assert rc == 1
+    assert "error:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("args", "missing"),
+    [
+        (["--model", "m"], "--base-url"),
+        (["--base-url", "http://127.0.0.1:1/v1"], "--model"),
+        ([], "--base-url"),
+        (["--base-url", " ", "--model", "m"], "--base-url"),
+        (["--base-url", "http://127.0.0.1:1/v1", "--model", ""], "--model"),
+        (["--base-url", "127.0.0.1:8080/v1", "--model", "m"], "--base-url"),
+    ],
+)
+def test_openai_without_a_usable_url_or_model_exits_2_naming_it(tmp_path, args, missing):
+    env = _env_without_key()
+    env["EMBEDDING_API_KEY"] = "sk-local-secret"
+
+    result = _run([str(_write_pairs(tmp_path)), "--embedder", "openai", *args], env=env)
+
+    assert result.returncode == 2
+    assert missing in result.stderr
+    assert "sk-local-secret" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("key", ["sk-secret\r\nX: 1", "sk-비밀"])
+def test_openai_key_that_cannot_be_sent_exits_2_without_printing_it(
+    tmp_path, embeddings_server, monkeypatch, capsys, key
+):
+    monkeypatch.setenv("EMBEDDING_API_KEY", key)
+
+    rc = grouping_report.main(_openai_args(tmp_path, embeddings_server))
+
+    out = capsys.readouterr()
+    assert rc == 2
+    assert "EMBEDDING_API_KEY" in out.err
+    assert embeddings_server.requests == []
+    for part in ("sk-secret", "sk-비밀"):
+        assert part not in out.out + out.err
+
+
+def test_the_usage_shows_a_qwen_example():
+    result = _run(["--help"])
+
+    assert result.returncode == 0
+    assert "--embedder openai" in result.stdout
+    assert "Qwen3-Embedding-0.6B" in result.stdout

@@ -1,4 +1,4 @@
-"""Report how labelled text pairs would group at each cosine threshold.
+r"""Report how labelled text pairs would group at each cosine threshold.
 
 Input is JSON Lines, one object per line: {"a": str, "b": str, "same": bool}.
 For each threshold t the report prints four rates:
@@ -27,6 +27,12 @@ Usage:
     python scripts/grouping_report.py PAIRS.jsonl --embedder hash
     UPSTAGE_API_KEY=... python scripts/grouping_report.py PAIRS.jsonl \
         --embedder upstage --passage-model M --query-model M
+    python scripts/grouping_report.py PAIRS.jsonl --embedder openai \
+        --base-url http://127.0.0.1:8080/v1 --model Qwen/Qwen3-Embedding-0.6B
+
+--embedder openai posts to BASE_URL/embeddings on any OpenAI-compatible
+server. The texts go as they are, with no instruction prefix, as stored
+records are embedded. Set EMBEDDING_API_KEY only if the server wants a key.
 """
 
 from __future__ import annotations
@@ -60,6 +66,7 @@ from cortex_mem.store.memory import InMemoryDatabase
 DEFAULT_THRESHOLDS = "0.5,0.6,0.7,0.8,0.85,0.9,0.95"
 RIVAL_LIMIT = 0.01
 KEY_ENV = "UPSTAGE_API_KEY"
+OPENAI_KEY_ENV = "EMBEDDING_API_KEY"
 DEFAULT_SHUFFLES = 9  # with the file order, ten arrival orders
 DEFAULT_SEED = 0
 _AT = datetime(2026, 1, 1, tzinfo=UTC)  # the index orders by arrival, not by time
@@ -266,15 +273,37 @@ def _non_negative_int(text: str) -> int:
     return value
 
 
+def _openai_embedder(base_url: str | None, model: str | None) -> Embedder | str:
+    """An embedder for an OpenAI-compatible server, or the reason it cannot be
+    made. The reason never quotes the key."""
+    base_url = (base_url or "").strip()
+    model = (model or "").strip()
+    if not base_url:
+        return "--base-url is required for openai"
+    if not base_url.startswith(("http://", "https://")):
+        return "--base-url must start with http:// or https://"
+    if not model:
+        return "--model is required for openai"
+    # Unset or blank sends no Authorization header at all.
+    api_key = os.environ.get(OPENAI_KEY_ENV, "").strip() or None
+    try:
+        # Stored texts and queries share one model; the report embeds stored texts only.
+        return UpstageEmbedder(api_key, model, model, base_url=base_url)
+    except ValueError:
+        return f"{OPENAI_KEY_ENV} is not a valid key (printable ASCII only)"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Measure and print the table. Returns 2 for bad input or settings
     (including a pairs file without both same and rival pairs), 1 when
     embedding fails, else 0."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("pairs", type=Path, help="JSON Lines file of {a, b, same} objects")
-    parser.add_argument("--embedder", choices=["hash", "upstage"], required=True)
-    parser.add_argument("--passage-model")
-    parser.add_argument("--query-model")
+    parser.add_argument("--embedder", choices=["hash", "upstage", "openai"], required=True)
+    parser.add_argument("--passage-model", help="upstage: model for stored texts")
+    parser.add_argument("--query-model", help="upstage: model for search queries")
+    parser.add_argument("--base-url", help="openai: server URL up to /embeddings, such as http://127.0.0.1:8080/v1")
+    parser.add_argument("--model", help="openai: model name the server embeds with")
     parser.add_argument("--thresholds", default=DEFAULT_THRESHOLDS)
     parser.add_argument(
         "--shuffles",
@@ -303,6 +332,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.embedder == "hash":
         embedder: Embedder = HashEmbedder()
+    elif args.embedder == "openai":
+        made = _openai_embedder(args.base_url, args.model)
+        if isinstance(made, str):
+            print(f"error: {made}", file=sys.stderr)
+            return 2
+        embedder = made
     else:
         api_key = os.environ.get(KEY_ENV, "").strip()
         if not api_key:
