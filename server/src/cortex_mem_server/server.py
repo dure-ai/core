@@ -27,6 +27,14 @@ Environment variables (only CORTEX_TEAM is required):
     UPSTAGE_API_KEY      Upstage key; required when CORTEX_EMBEDDER=upstage; never printed
     CORTEX_GROUP_THRESHOLD  similarity from 0 to 1 at which records are grouped (default: 0.9)
 
+With --http (see README), one process serves many people over streamable HTTP:
+    CORTEX_RELATIONS     teams file (TOML); required with --http
+    CORTEX_HTTP_HOST     bind address (default: 127.0.0.1)
+    CORTEX_HTTP_PORT     port (default: 8765)
+    CORTEX_PUBLIC_URL    the URL clients use (default: http://host:port)
+Every request then carries a bearer token kept in CORTEX_DB_URL (PostgreSQL,
+required); CORTEX_TEAM and CORTEX_USER are not used.
+
 One server process is one session: Claude Code starts a process per session.
 Processes share the SQLite file or the PostgreSQL database; the runtime delivers each event once.
 
@@ -41,12 +49,15 @@ without serving. It needs the store and embedding variables only.
 """
 
 import argparse
+import copy
 import getpass
 import importlib
 import logging
 import math
 import os
-from collections.abc import Callable, Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
@@ -55,8 +66,14 @@ from typing import Any, cast, get_args
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+import anyio.to_thread
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import AnyHttpUrl
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from cortex_mem.access import event_visible, knowledge_visible
 from cortex_mem.contract import Caller, Engine, Event, Outcome, Scope, Signal
@@ -72,6 +89,18 @@ from cortex_mem.runtime import Runtime
 from cortex_mem.store.base import Database
 from cortex_mem.store.postgres import PostgresDatabase, check_lock_timeout
 from cortex_mem.store.sqlite import SqliteDatabase
+
+from .auth import (
+    ADMIN,
+    READ,
+    RETRACT,
+    PostgresTokenStore,
+    RelationsFile,
+    StaticTokenVerifier,
+    TokenRecord,
+    unteamed,
+    write_limit,
+)
 
 ENGINE_ALIASES = {
     "promote_all": "cortex_mem.engines.baseline:PromoteAllEngine",
@@ -165,6 +194,7 @@ class Service:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         max_failures: int | None = None,
         index: Index | None = None,
+        limit: Scope | None = None,
     ) -> None:
         name, built = load_engine(engine)
         self.db = db  # exposed so callers and tests can close the store
@@ -176,11 +206,27 @@ class Service:
         self.user, self.team, self.session, self.agent = user, team, session, agent
         self.repo = repo  # the configured repo: picks the scope policy; a tool argument only says where
         self.policy = policy
+        self.limit: Scope | None = limit  # the widest scope the caller's token may write; None: no token (stdio)
         self.clock = clock
         self._skipped_logged = 0
         self._cited: set[str] = set()  # what this session's records cite as handed (one process, one session)
         self._outage = False  # an embedding outage has been logged and has not ended yet
         self._mismatch: str | None = None  # the index mismatch that has been logged and has not ended yet
+
+    def acting_as(
+        self, user: str, team: str, session: str, repo: str | None, policy: ScopePolicy, limit: Scope | None
+    ) -> "Service":
+        """This service for one HTTP request's caller. The runtime and the store
+        are shared; who is calling, the repo whose policy applies and the token's
+        write limit are the request's."""
+        other = copy.copy(self)
+        other.user, other.team, other.session, other.repo = user, team, session, repo
+        other.policy, other.limit = policy, limit
+        other._cited = set()
+        return other
+
+    def _capped(self, scope: Scope) -> Scope:
+        return scope if self.limit is None else _narrow(scope, self.limit)
 
     def _caller(self, repo: str | None = None, context: Mapping[str, str] | None = None) -> Caller:
         return self._caught_up(repo, context)[0]
@@ -301,7 +347,7 @@ class Service:
             )
         caller = self._caller(repo)
         self._cited.update(refs)
-        effective = self.policy.resolve(scope, self.repo)
+        effective = self._capped(self.policy.resolve(scope, self.repo))
         id, delivered, pending = self._append(
             caller, kind="record", scope=effective, text=text, signal=signal,
             conditions=conditions, refs=tuple(refs), repo=caller.repo, rev=rev,
@@ -388,7 +434,7 @@ class Service:
         the MCP tool always leaves it so. Only the CLI, run by CI or a person,
         passes "test" or "human" (with the commit as `rev`)."""
         caller = self._caller(repo)
-        effective = _narrow(scope, self._outcome_default(caller, refs))
+        effective = self._capped(_narrow(scope, self._outcome_default(caller, refs)))
         restated = self._restate(caller, replaced_by, outcome, refs) if replaced_by else None
         # The judgement must reach whoever sees the judged item, but the agent's
         # words follow the repo's policy: past it, only the judgement is shared.
@@ -583,11 +629,13 @@ def _open_database() -> SqliteDatabase | PostgresDatabase:
         raise SystemExit(f"cortex-mem: could not open the PostgreSQL store: {reason} ({type(exc).__name__})") from None
 
 
-def service_from_env() -> Service:
+def service_from_env(identity: tuple[str, str] | None = None) -> Service:
     """A service for this process, configured by the environment variables
     above: the store, embedder and index the MCP server uses. The cortex-mem
-    CLI builds its service here too, so both see the same store the same way."""
-    user, team = _identity()
+    CLI builds its service here too, so both see the same store the same way.
+    `identity` replaces CORTEX_USER and CORTEX_TEAM (the HTTP server takes
+    the caller from each request instead)."""
+    user, team = identity or _identity()
     db = _open_database()
     embedder, threshold = _embedder(), _group_threshold()
     return Service(
@@ -611,6 +659,51 @@ def get_service() -> Service:
     if _service is None:
         _service = service_from_env()
     return _service
+
+
+@dataclass
+class _Http:
+    """What the HTTP server needs to turn a request's token into a caller."""
+
+    base: Service
+    verifier: StaticTokenVerifier
+    relations: RelationsFile
+    # The runtime and Service keep per-process state that was written for one
+    # session per process; tool calls run in worker threads, so they take turns.
+    lock: threading.Lock
+
+    def acting(self, user: str, scopes: Sequence[str], repo: str | None, limit: Scope | None) -> Service:
+        relations = self.relations.current()
+        team = relations.team_of(user)
+        if team is None:
+            team = unteamed(user)
+            limit = None if limit is None else _narrow(limit, "personal")
+        owned = repo if relations.owns(team, repo) else None
+        return self.base.acting_as(
+            user=user, team=team, session=uuid4().hex, repo=owned,
+            policy=ScopePolicy("personal", tuple(relations.repo_defaults)), limit=limit,
+        )
+
+
+_http: _Http | None = None
+
+
+@contextmanager
+def _using(need: str, repo: str | None = None) -> Iterator[Service]:
+    """The service for this tool call: the process's own over stdio; over
+    HTTP, one acting as the token's user, after checking the token may do
+    `need` (a scope, or "write" for either write scope)."""
+    if _http is None:
+        yield get_service()
+        return
+    token = get_access_token()
+    if token is None or not token.subject:  # the bearer middleware lets none through; never act as no one
+        raise ToolError("authentication required")
+    limit = write_limit(token.scopes)
+    if (need == "write" and limit is None) or (need != "write" and need not in token.scopes):
+        raise ToolError(f"insufficient_scope: this token may not {'write' if need == 'write' else need}")
+    with _http.lock:
+        yield _http.acting(token.subject, token.scopes, repo, limit)
 
 
 @mcp.tool()
@@ -642,10 +735,11 @@ def record_episode(
     your record, which is what turns it into team knowledge.
     When team knowledge on the same topic exists it comes back in related,
     with next saying what to do if your record replaces one of them."""
-    try:
-        return get_service().record(text, scope, conditions, refs or (), repo, rev)
-    except ValueError as exc:  # tell the agent why, not just that it failed
-        raise ToolError(str(exc)) from exc
+    with _using("write", repo) as service:
+        try:
+            return service.record(text, scope, conditions, refs or (), repo, rev)
+        except ValueError as exc:  # tell the agent why, not just that it failed
+            raise ToolError(str(exc)) from exc
 
 
 @mcp.tool()
@@ -668,12 +762,12 @@ def recall(
     embedding outage; they arrive on later calls. Fails when this server's
     index settings are not the store's: a person has to fix the configuration,
     so tell them instead of retrying."""
-    service = get_service()
-    try:
-        memories = service.recall(query, scope, k, repo, context)
-    except IndexMismatch as exc:
-        raise ToolError(f"{exc}. {REBUILD_HINT}.") from exc
-    return {"memories": memories, "pending": service.pending()}
+    with _using(READ, repo) as service:
+        try:
+            memories = service.recall(query, scope, k, repo, context)
+        except IndexMismatch as exc:
+            raise ToolError(f"{exc}. {REBUILD_HINT}.") from exc
+        return {"memories": memories, "pending": service.pending()}
 
 
 @mcp.tool()
@@ -711,11 +805,91 @@ def report_outcome(
     replaces the memories in refs. They keep standing until your record passes
     an outside check."""
     del signal  # kept so clients that send it still work; the server sets the signal
+    with _using("write", repo) as service:
+        try:
+            # The signal is fixed here: an agent cannot vouch for itself as a test or a reviewer.
+            return service.report_outcome(outcome, refs, text, scope, repo, replaced_by)
+        except ValueError as exc:  # e.g. empty refs: tell the agent why, not just that it failed
+            raise ToolError(str(exc)) from exc
+
+
+def _error(status: int, error: str, description: str) -> JSONResponse:
+    headers = {"WWW-Authenticate": f'Bearer error="{error}"'} if status in (401, 403) else None
+    return JSONResponse({"error": error, "error_description": description}, status_code=status, headers=headers)
+
+
+async def _authorize(request: Request, scope: str) -> TokenRecord | JSONResponse:
+    """The token of a request to an admin route if it is a person's and holds
+    `scope`. These routes sit outside the MCP endpoint and its middleware, so
+    they check the bearer token themselves."""
+    assert _http is not None
+    header = request.headers.get("authorization", "")
+    raw = header[7:] if header.lower().startswith("bearer ") else ""
+    record = await anyio.to_thread.run_sync(_http.verifier.lookup, raw)
+    if record is None:
+        return _error(401, "invalid_token", "a valid bearer token is required")
+    if record.kind != "human" or scope not in record.scopes:
+        return _error(403, "insufficient_scope", f"requires a person's token with {scope}")
+    return record
+
+
+async def _retract_route(request: Request) -> JSONResponse:
+    """POST {"id": <knowledge id>, "reason": "..."}: a person retracts their
+    team's (or their own) knowledge. It is recorded as that person's failure
+    judgement (signal "human"); the engine decides what to demote."""
+    record = await _authorize(request, RETRACT)
+    if isinstance(record, JSONResponse):
+        return record
     try:
-        # The signal is fixed here: an agent cannot vouch for itself as a test or a reviewer.
-        return get_service().report_outcome(outcome, refs, text, scope, repo, replaced_by)
-    except ValueError as exc:  # e.g. empty refs: tell the agent why, not just that it failed
-        raise ToolError(str(exc)) from exc
+        body = await request.json()
+    except ValueError:
+        body = None
+    id = body.get("id") if isinstance(body, dict) else None
+    reason = body.get("reason", "") if isinstance(body, dict) else ""
+    if not isinstance(id, str) or not id or not isinstance(reason, str):
+        return _error(400, "invalid_request", 'expected {"id": "<knowledge id>", "reason": "..."}')
+
+    def retract() -> JSONResponse:
+        assert _http is not None
+        with _http.lock:
+            # A retraction is authorized by RETRACT itself, so it is not capped by the token's write scopes:
+            # the judgement has to reach everyone who sees the item.
+            service = _http.acting(record.user, record.scopes, None, None)
+            found = service.runtime.knowledge.get([id])
+            if not found:
+                return _error(404, "not_found", f"no knowledge item {id!r}")
+            item = found[0]
+            if not ((item.scope == "team" and item.owner == service.team)
+                    or (item.scope == "personal" and item.owner == service.user)):
+                return _error(403, "insufficient_scope", "you may retract only your team's or your own knowledge")
+            out = service.report_outcome("failure", [id], reason, signal="human")
+            return JSONResponse({"retracted": id, "outcome": out["id"], "delivered": out["delivered"]})
+
+    return await anyio.to_thread.run_sync(retract)
+
+
+async def _delete_route(request: Request) -> JSONResponse:
+    record = await _authorize(request, ADMIN)
+    if isinstance(record, JSONResponse):
+        return record
+    return _error(501, "not_implemented", "deletion waits for its design (dure-ai/core#23)")
+
+
+def build_http(base: Service, verifier: StaticTokenVerifier, relations: RelationsFile, public_url: str) -> MCPServer:
+    """The MCP server over HTTP: every request carries a bearer token, and the
+    tools act as the token's user. One per process."""
+    global _http
+    _http = _Http(base, verifier, relations, threading.Lock())
+    server = MCPServer(
+        "cortex-mem",
+        token_verifier=verifier,
+        auth=AuthSettings(issuer_url=AnyHttpUrl(public_url), resource_server_url=None, required_scopes=[READ]),
+    )
+    for tool in (record_episode, recall, report_outcome):
+        server.add_tool(tool)
+    server.custom_route("/v1/retract", methods=["POST"])(_retract_route)
+    server.custom_route("/v1/delete", methods=["POST"])(_delete_route)
+    return server
 
 
 def rebuild_index(db: Database, embedder: Embedder | None, threshold: float) -> str:
@@ -757,6 +931,39 @@ def _rebuild_and_exit() -> None:
         db.close()
 
 
+def _serve_http() -> None:
+    url = _db_url()
+    if url is None:
+        raise SystemExit("cortex-mem: --http keeps its tokens in PostgreSQL; set CORTEX_DB_URL")
+    relations_path = os.environ.get("CORTEX_RELATIONS", "").strip()
+    if not relations_path:
+        raise SystemExit("cortex-mem: --http needs CORTEX_RELATIONS, the path of the teams file")
+    try:
+        relations = RelationsFile(relations_path)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"cortex-mem: could not read the relations file {relations_path}: {exc}") from None
+    host = os.environ.get("CORTEX_HTTP_HOST", "127.0.0.1").strip()
+    port_raw = os.environ.get("CORTEX_HTTP_PORT", "8765").strip()
+    if not port_raw.isdigit() or not 0 < int(port_raw) < 65536:
+        raise SystemExit(f"cortex-mem: CORTEX_HTTP_PORT must be a port number, got {port_raw!r}")
+    port = int(port_raw)
+    public_url = os.environ.get("CORTEX_PUBLIC_URL", "").strip() or f"http://{host}:{port}"
+    _max_failures()
+    _embedder()
+    _group_threshold()
+    _lock_timeout()
+    _vector_index()
+    # The base service's own identity is never used: every call acts as its token's user.
+    base = service_from_env(identity=("", ""))
+    try:
+        base.runtime.check_index()
+    except IndexMismatch as exc:
+        raise SystemExit(f"cortex-mem: {exc}. {REBUILD_HINT}.") from None
+    verifier = StaticTokenVerifier(PostgresTokenStore(url))
+    server = build_http(base, verifier, relations, public_url)
+    server.run("streamable-http", host=host, port=port, stateless_http=True, json_response=True)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="cortex-mem-server", description="The cortex-mem MCP server (stdio).")
     parser.add_argument(
@@ -768,12 +975,23 @@ def main(argv: Sequence[str] | None = None) -> None:
             "the event log once afterwards"
         ),
     )
+    parser.add_argument(
+        "--http",
+        action="store_true",
+        help=(
+            "serve several people over streamable HTTP instead of one session over stdio; every request "
+            "needs a bearer token (cortex-mem token issue), and CORTEX_RELATIONS names the teams file"
+        ),
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")  # stderr
     if args.rebuild_index:
         # One run by a person, never a setting: a value that stays in a session's configuration
         # would let two sessions with different settings rebuild over each other again.
         _rebuild_and_exit()
+        return
+    if args.http:
+        _serve_http()
         return
     _identity()  # fail at start, not at the first tool call
     _max_failures()

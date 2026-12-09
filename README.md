@@ -99,6 +99,49 @@ cortex-mem review <id> replace --commit <sha>                 # 커밋 메시지
 - **이 명령을 누가 실행하는지 확인하지 않는다.** DB에 쓸 수 있으면 누구나 `test`·`human` 신호를 넣을 수 있다. 에이전트의 허용 명령에 넣지 않는다.
 - amend는 작성 시각으로 알아본다(`--amend --reset-author`는 새 커밋으로 보인다). 대체 선언(`replaced_by`)은 TierEngine만 이해한다.
 
+## 여러 사람이 쓰는 HTTP 서버 (`--http`)
+
+stdio 서버는 프로세스 하나가 사람 하나다. `--http`는 서버 하나가 여러 사람의 요청을 받고, 요청마다 토큰으로 호출자를 정한다. 설계는 `docs/specs/2026-11-15-http-token-auth.md`의 간이 정적 토큰 모드다.
+
+```bash
+# 토큰 발급(원문은 이때 한 번만 출력, DB에는 SHA-256 해시만)
+CORTEX_DB_URL=postgresql://... cortex-mem token issue --user alice@acme.com --kind agent
+CORTEX_DB_URL=postgresql://... cortex-mem token issue --user bob@acme.com --kind human --scope memory:read --scope memory:retract
+cortex-mem token list [--user ...]
+cortex-mem token revoke <토큰 id>
+
+# 서버
+CORTEX_DB_URL=postgresql://... CORTEX_RELATIONS=/etc/cortex/relations.toml cortex-mem-server --http
+
+# 사람이 팀 지식을 철회
+CORTEX_SERVER_URL=http://127.0.0.1:8765 CORTEX_TOKEN=<사람 토큰> cortex-mem retract <지식 id> --reason "v2로 대체"
+```
+
+| 토큰 종류 | 가질 수 있는 scope | 기본 만료 |
+|---|---|---|
+| `agent` | `memory:read`, `memory:write:personal`, `memory:write:team` | 30일 |
+| `human` | 위 셋 + `memory:retract`, `memory:admin` | 90일 |
+| `ci` | `memory:signal:approve` (승인 신호, 아직 쓰는 곳 없음) | 90일 |
+
+팀 소속과 저장소는 `CORTEX_RELATIONS` 파일(TOML)에서 읽는다. 60초마다 바뀌었는지 보고 다시 읽는다.
+
+```toml
+[teams.payments]
+members = ["alice@acme.com", "bob@acme.com"]
+repos = ["acme/api", "acme/billing-*"]
+
+[repo_defaults]        # CORTEX_REPO_SCOPES와 같은 뜻, 먼저 맞는 것이 적용
+"acme/*" = "team"
+```
+
+- **토큰 없음, 틀린 토큰, 만료·폐기된 토큰은 401**, `memory:read`가 없는 토큰은 MCP 엔드포인트에서 403이다. 쓰기 scope가 없으면 `record_episode`·`report_outcome`이 `insufficient_scope` 도구 오류를 낸다.
+- **쓰기 범위는 `min(저장소 기본 범위, 토큰 상한)`**이고 에이전트는 그 안에서 좁히기만 한다. 도구 인자 `repo`가 호출자 팀이 소유한 저장소일 때만 그 저장소의 기본 범위를 쓰고, 아니면 위치로만 남기고 personal로 쓴다. 다른 팀 저장소 이름을 대서 범위를 넓힐 수 없다. 팀이 없는 사람은 personal만 쓴다.
+- **철회(`POST /v1/retract`)는 `human` 토큰과 `memory:retract`가 필요하다.** 대상은 자기 팀의 team 지식이나 자기 personal 지식뿐이다. 철회는 그 사람의 failure 판정(`signal="human"`)으로 남고, 무엇을 내릴지는 엔진이 정한다. MCP 도구로는 열지 않는다: 에이전트의 도구 목록에 철회가 없게 하려는 것이다.
+- **삭제(`POST /v1/delete`)는 `human` 토큰과 `memory:admin`이 필요하고, 지금은 501을 낸다.** 삭제 설계(#23) 뒤에 만든다.
+- **토큰만으로는 사람과 에이전트를 구분할 수 없다.** 에이전트는 사람의 셸에서 그 사람의 자격 증명으로 돈다. 그래서 철회·삭제는 `human` 토큰에만 주고, 사람 토큰을 에이전트가 읽을 수 없는 곳에 두는 것은 운영자 책임이다.
+- 토큰은 PostgreSQL의 `api_tokens` 표에 둔다(`CORTEX_DB_URL` 필수). 행은 지우지 않고 폐기 시각을 남기며, 폐기는 다음 요청부터 바로 반영된다.
+- 도구 호출은 한 번에 하나씩 처리한다. 런타임과 서비스가 프로세스당 한 세션을 가정한 상태를 들고 있어서다. 바인드 주소·포트·공개 URL은 `CORTEX_HTTP_HOST`(기본 127.0.0.1), `CORTEX_HTTP_PORT`(기본 8765), `CORTEX_PUBLIC_URL`이다.
+
 ## PostgreSQL
 
 ```bash
