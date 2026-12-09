@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from array import array
 from collections.abc import Callable, Iterable, Sequence
-from typing import Literal, Protocol
+from typing import IO, Literal, Protocol
 
 from cortex_mem.store.text import bigrams, words
 
@@ -151,6 +151,22 @@ class HashEmbedder:
         return [x / norm for x in vec]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect: urllib would copy the Authorization header to
+    whatever host the Location names, so the key reaches only `base_url`."""
+
+    def redirect_request(  # pyright: ignore[reportImplicitOverride]
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> None:
+        """None: urllib then raises the redirect as an HTTPError."""
+
+
 class UpstageEmbedder:
     """Embedder backed by the Upstage embeddings HTTP API."""
 
@@ -187,6 +203,7 @@ class UpstageEmbedder:
         self.timeout = timeout
         self.batch = max(1, batch)
         self._dim: int | None = None
+        self._opener: urllib.request.OpenerDirector = urllib.request.build_opener(_NoRedirect())
 
     @property
     def dim(self) -> int:
@@ -246,7 +263,7 @@ class UpstageEmbedder:
                 method="POST",
                 headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
             )
-            with urllib.request.urlopen(request, timeout=self.timeout) as resp:
+            with self._opener.open(request, timeout=self.timeout) as resp:  # pyright: ignore[reportAny]
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             exc.close()

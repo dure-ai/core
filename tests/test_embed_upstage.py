@@ -1,3 +1,4 @@
+import contextlib
 import json
 import threading
 import time
@@ -17,6 +18,7 @@ class Fake:
         self.body = None  # callable(request_json) -> bytes/obj, or None for default
         self.delay = 0.0
         self.base_url = ""
+        self.headers = {}  # extra response headers, such as Location
 
 
 def _default(req):
@@ -42,6 +44,8 @@ def fake():
                 self.send_response(state.status(req) if callable(state.status) else state.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
+                for name, value in state.headers.items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(payload)
             except OSError:
@@ -293,3 +297,60 @@ def test_a_400_for_several_texts_is_not_a_rejection(fake):
     with pytest.raises(EmbeddingError) as info:
         emb.embed(["a", "b"], "passage")  # the index then tries them one at a time
     assert not isinstance(info.value, EmbeddingRejected)
+
+
+# ── redirects ───────────────────────────────────────────────────────────────
+
+
+@contextlib.contextmanager
+def _elsewhere():
+    """Another host (localhost, not 127.0.0.1) that records every request it gets."""
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _record(self):
+            seen.append((self.command, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = _record
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield f"http://localhost:{server.server_address[1]}", seen
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_a_redirect_is_refused_and_the_key_never_leaves_base_url(fake, code):
+    with _elsewhere() as (url, seen):
+        fake.status = code
+        fake.headers["Location"] = url + "/embeddings"
+
+        with pytest.raises(EmbeddingError, match=f"HTTP {code}") as info:
+            make(fake).embed(["a", "b"], "passage")
+
+    assert seen == []
+    assert len(fake.requests) == 1
+    assert KEY not in str(info.value)
+
+
+def test_a_redirect_for_one_text_is_an_outage_not_a_refused_text(fake):
+    with _elsewhere() as (url, seen):
+        fake.status = 302
+        fake.headers["Location"] = url + "/embeddings"
+
+        with pytest.raises(EmbeddingError) as info:
+            make(fake).embed(["a"], "passage")
+
+    assert not isinstance(info.value, EmbeddingRejected)
+    assert seen == []
