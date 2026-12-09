@@ -298,7 +298,8 @@ class LedgerEngine:
         unless the row is verified support dated after `invalid_since`,
         which revives it for re-evaluation."""
         success = event.outcome == "success"
-        own_report = event.kind == "outcome" and event.signal in (None, "self")
+        # A human_confirm marked "self" is the agent's own report too (see channel_of).
+        own_report = event.signal == "self" or (event.kind == "outcome" and event.signal is None)
         if own_report and success:
             # usefulness, not truth: no vote; only once the session was handed it
             seen = store.seen(event.session, claim.id)

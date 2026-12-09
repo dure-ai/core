@@ -74,6 +74,14 @@ def test_a_human_confirmation_promotes_alone():
     assert state(db).evidence("c-e1")[-1].channel == "human"
 
 
+def test_a_human_confirmation_marked_self_does_not_promote_alone():
+    rt, db = runtime()
+    rt.append(ev("e1", FACT))
+    rt.append(judgment("e2", "u2", kind="human_confirm", signal="self", minutes=1))
+    assert knowledge_ids(db) == []
+    assert state(db).evidence("c-e1")[-1].channel == "observation"
+
+
 def test_an_agents_own_success_report_is_usefulness_not_truth():
     rt, db = runtime()
     rt.append(ev("e1", FACT))

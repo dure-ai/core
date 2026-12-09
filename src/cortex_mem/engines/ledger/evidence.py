@@ -27,8 +27,12 @@ def in_scope(event: Event, claim: Claim) -> bool:
 
 
 def channel_of(event: Event) -> Channel:
-    """The evidence channel of an event."""
-    if event.kind == "human_confirm" or event.signal == "human":
+    """The evidence channel of an event.
+
+    A `human_confirm` counts as human unless its signal says the agent itself made it: the
+    server marks authority with `signal`, so "self" wins over the kind.
+    """
+    if event.signal == "human" or (event.kind == "human_confirm" and event.signal != "self"):
         return "human"
     if event.signal in ("test", "review", "doc"):
         return event.signal
