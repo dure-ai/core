@@ -68,7 +68,8 @@ def test_in_scope_personal_claim():
         ("outcome", "self", "observation"),
         ("outcome", None, "observation"),
         ("human_confirm", None, "human"),
-        ("human_confirm", "self", "human"),
+        # The kind says a person confirmed, the signal says the agent itself did: trust the signal.
+        ("human_confirm", "self", "observation"),
         ("human_confirm", "test", "human"),
     ],
 )
